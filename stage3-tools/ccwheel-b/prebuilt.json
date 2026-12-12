@@ -5,7 +5,7 @@
   "base_cave": "0x6030f05b",
   "cave_align": 16,
   "sources_sha256": {
-    "ccwheel_b.s": "9b16d2a24eb7af5a21d2db48228a573d0a4466ec615a4fad59d712b4b8c82c30",
+    "ccwheel_b.s": "92029e1ccb775fd38c61f9c839c6925e49970806d9a620d92d3d9ac989c3111f",
     "ccwheel_b.ld": "b553ef5434fe750993a21d7c74d8832efd27a64cc567ed9f7e052b34bc7fd5ce"
   },
   "symbols": {

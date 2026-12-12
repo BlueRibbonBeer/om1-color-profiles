@@ -8,6 +8,20 @@
         .section .hookC3DAllow,"ax"
         .globl  hookC3DAllow
 hookC3DAllow:
+.ifdef TARGET_E143
+        jmp     cave_c3d_allow
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+.else
         clr     d1
         extbu   d0
         cmp     2,d0
@@ -23,6 +37,7 @@ hookC3DAllow:
         nop
         nop
         nop
+.endif
 
         .section .hookVDPack,"ax"
         .globl  hookVDPack
@@ -133,29 +148,61 @@ hookReset:
         .globl  cm_node11
         .globl  cm_zones
 
+.ifdef TARGET_E143
+cave_c3d_allow:
+        clr     d1
+        extbu   d0
+        cmp     2,d0
+        bls     1f
+        cmp     9,d0
+        bne     2f
+1:
+        mov     1,d1
+2:
+        mov     d1,d0
+        exthu   d0
+        retf    [],0
+.endif
+
 /* ---- VARIOUS_DRAW case 0 packers: 12 clamped zones + cursor (1..12) ---- */
 cave_vdpack:
         movm    [d2,d3,a2,a3],(sp)
         add     -4,sp                   /* reserve (0,sp) word for call MDR */
         mov     sp,a0
+.ifdef TARGET_E143
+        add     208,a0                  /* (sp_orig - 20) + 208 = sp_orig + 188 */
+.else
         add     116,a0                  /* (sp_orig - 20) + 116 = sp_orig + 96 */
+.endif
         call    vd_fill_13,[],4
         add     4,sp
         movm    (sp),[d2,d3,a2,a3]
         mov     sp,a0
+.ifdef TARGET_E143
+        add     188,a0
+.else
         add     96,a0
+.endif
         jmp     vd_cont
 
 cave_vdpack2:
         movm    [d2,d3,a2,a3],(sp)
         add     -4,sp                   /* reserve (0,sp) word for call MDR */
         mov     sp,a0
+.ifdef TARGET_E143
+        add     56,a0                   /* (sp_orig - 20) + 56 = sp_orig + 36 */
+.else
         add     64,a0                   /* (sp_orig - 20) + 64 = sp_orig + 44 */
+.endif
         call    vd_fill_13,[],4
         add     4,sp
         movm    (sp),[d2,d3,a2,a3]
         mov     sp,a3
+.ifdef TARGET_E143
+        add     36,a3
+.else
         add     44,a3
+.endif
         jmp     vd2_cont
 
 /* vd_fill_13: a0 = 13-byte destination buffer ({zones[0..11], cursor(1..12)}). */
@@ -734,7 +781,11 @@ cave_get:
         cmp     0,d1
         bne     get_plain
         mov     (12,sp),d3
+.ifdef TARGET_E143
+        mov     0x6041029c,d2
+.else
         mov     0x6040c4c9,d2
+.endif
         cmp     d2,d3
         bne     get_plain
 cave_get_spoof:

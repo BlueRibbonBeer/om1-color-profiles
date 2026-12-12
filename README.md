@@ -1,19 +1,20 @@
 # OM-1 Color Mod & Firmware Research Workspace
 
-基于 **OM-1（移植版 OM-1 II `E146->E143` / `E14P` 基线）** 的固件逆向分析、**CCWheel-5P**（5 套独立 12 色区色彩配置）、**CCWheel-B**（单档 12 色区色轮）、色彩预设、对焦包围移植工具及 `om-emu` 模拟器工程集合。
+基于 **OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统）** 的固件逆向分析、**CCWheel-5P**（5 套独立 12 色区色彩配置）、**CCWheel-B**（单档 12 色区色轮）、色彩预设、对焦包围移植工具及 `om-emu` 模拟器工程集合。
 
 > **⚠️ 版权与固件说明**  
 > 本仓库 **不包含任何官方或修改后的相机固件二进制文件**（`.BIN` / `.bin` / NAND 解包镜像等已在 `.gitignore` 中排除）。  
 > 请自行准备合规的基线固件镜像后再使用本仓库工具生成刷机包或运行仿真验证。
 
-> **⚠️ 基线固件兼容性说明（必读）**  
-> 本套补丁中的所有 **Hook 地址、Picture Mode 扩展表与 C3D/UI 偏移** 均绑定在 **OM-1 II 移植版（`E146 -> E143` / `E14P`）血统** 上：
-> - **官方移植基线**：`OM1-2-PORT-VERSION.BIN`（Block 0 主块 `33,554,368` 字节，SHA-256 前缀 `9c43cf0ff5ef7a97`）
-> - **同源衍生改版固件**：任何**基于同一 `E146 -> E143` 移植版继续修改**、且未占用相同 Hook 点位的 OM-1 固件（例如第三方已经改过菜单/功能的 `E1439999.BIN`）均可直接传入处理！
->   - 构建器会自动搜索 Section 1/2 中空闲的 `0xFF` ROM 区域，结合 [`prebuilt.json`](./stage3-tools/ccwheel-5p/prebuilt.json) 内的 ELF 重定位表**用纯 Python 动态重定位 `.text` 代码洞与 `DATA_CAVE`**（无需安装交叉编译器），并自动同步已重定位的 `PM_PAGE` 描述符与 Section 边界字，完整保留原衍生固件的其他全部修改（含 Block 0 之后的区块）。
+> **⚠️ 固件兼容性矩阵（自动识别血统 + 纯 Python 动态重定位）**  
+> [patch_firmware.py](./patch_firmware.py) 与底层构建器内置双血统映射表及纯 Python ELF 重定位引擎，可自动识别并在同一入口处理以下 **4 类 OM-1 固件**：
+> 1. **OM-1 II 移植版官方基线（`e14p`）**：`OM1-2-PORT-VERSION.BIN`（Block 0 主块 `33,554,368` 字节，SHA-256 前缀 `9c43cf0ff5ef7a97`，`END1=0x6030d000`）
+> 2. **基于 `e14p` 移植版的兼容衍生改版固件**：任何在同一 `E146 -> E143` 移植版上继续修改、且未占用本套 Hook 点位的固件（如第三方 `E1439999.BIN`）
+> 3. **原厂 OM-1 v1.9 官方基线（`e143`）**：`OLY_E_143_1900_0000_0000.BIN`（Block 0 主块 `33,554,368` 字节，SHA-256 前缀 `7f791611580925f3`，`END1=0x602f5000`、`END2=0x60715000`）
+> 4. **基于原厂 `e143` v1.9 的兼容衍生改版固件**：任何在原厂 OM-1 v1.9 上继续修改（菜单/功能/文字等）、且未占用本套 Hook 点位的固件（如 `OLY_E_143_1900_0000_0000_EDIT.BIN`）
 >
-> **原厂 OM-1 (`E143`)、原厂 OM-1 II (`E146`) 及存在 Hook 冲突的固件仍将被严格拦截！**  
-> [patch_firmware.py](./patch_firmware.py) 会自动校验 `OE\x14\x30` 机型头、Block 0 校验和、Section 边界及 `E14P` 核心代码锚点，不匹配将立即中止以防止错刷变砖。
+> - **自动处理机制**：自动检测血统（`e14p` / `e143`），在 Section 1/2 中搜索连续空闲 `0xFF` ROM 区域（避开衍生固件已占用的地址），结合 `prebuilt.json`（`e14p`）或 `prebuilt_e143.json`（`e143`）中的 ELF 重定位元数据**以纯 Python 动态重定位 `.text` 代码洞与 `DATA_CAVE`**，并自动扫描与同步衍生 `PM_PAGE` 描述符及 Section 边界字，完整保留衍生固件的既有修改（含 Block 0 之后的其他区块）。
+> - **安全拦截**：原厂 OM-1 II（`E146`，头不是 `OE\x14\x30`）、非 v1.9 固件、已注入色轮补丁或存在 Hook 地址冲突的镜像仍会被严格拦截并报错中止。
 
 ---
 
@@ -21,25 +22,28 @@
 
 终端用户及自动化 Agent 只需 **Python 3.8+（仅标准库，Windows / macOS / Linux 原生直接运行，零第三方依赖、不需要 WSL、不需要安装交叉编译器）**。
 
-仓库内已随附预编译的纯文本 Hook 机器码清单（[`stage3-tools/ccwheel-5p/prebuilt.json`](./stage3-tools/ccwheel-5p/prebuilt.json) 与 [`stage3-tools/ccwheel-b/prebuilt.json`](./stage3-tools/ccwheel-b/prebuilt.json)，仅含原创 Hook 字节码，不含任何官方固件内容）。
+仓库内已随附预编译的纯文本双血统 Hook 机器码清单（[`stage3-tools/ccwheel-5p/prebuilt.json`](./stage3-tools/ccwheel-5p/prebuilt.json)、[`stage3-tools/ccwheel-5p/prebuilt_e143.json`](./stage3-tools/ccwheel-5p/prebuilt_e143.json) 以及 [`stage3-tools/ccwheel-b/prebuilt.json`](./stage3-tools/ccwheel-b/prebuilt.json)、[`stage3-tools/ccwheel-b/prebuilt_e143.json`](./stage3-tools/ccwheel-b/prebuilt_e143.json)，仅含原创 Hook 字节码与重定位表，不含任何官方固件内容）。
 
 ### 1. 构建 CCWheel-5P（推荐：5 套独立 12 色区色彩配置）
 ```bash
-python patch_firmware.py <path/to/OM1-2-PORT-VERSION.BIN>
+# 支持任意 E14P / E143 官方基线或衍生改版 .BIN，程序会自动识别血统并注入
+python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 ```
 可选参数：
 - `--variant ccwheel-b`：改为构建单档原位版 **CCWheel-B**
 - `--out-dir <dir>`：指定输出目录（默认写入 `./out-fs1`）
-- `--extract-only`：仅解扰并校验 Block 0，导出 `e14p-base-main.bin`（供开发或 `om-emu` 使用）
-- `--keep-base`：构建完成后在输出目录保留 `e14p-base-main.bin`
+- `--extract-only`：仅解扰并校验 Block 0，导出 `<lineage>-base-main.bin`（供开发或 `om-emu` 使用）
+- `--keep-base`：构建完成后在输出目录保留 `<lineage>-base-main.bin`
 
 ### 2. 输出文件与标准参考哈希
-运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成完全确定性的刷机镜像：
+运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成完全确定性的刷机镜像（衍生改版固件同样会自动重定位并验证 Block 0 自洽性后直接打包）：
 
-| 变体 (`--variant`) | 输出刷机文件 / SD 卡目录文件 | 标准 SHA-256 |
-| --- | --- | --- |
-| `ccwheel-5p`（默认） | `E1431900-fs1-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` | `d6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58` |
-| `ccwheel-b` | `E1431900-fs1-ccwheel-b.BIN`<br>`to-card-ccwheel-b/DCOLYMP/E1439999.BIN` | `6204ef3070056bb42a521f78ccdd4d3f96a44eff7b4e907e1191f88a30267b12` |
+| 血统 | 变体 (`--variant`) | 输出刷机文件 / SD 卡目录文件 | 官方基线输出 SHA-256 |
+| --- | --- | --- | --- |
+| `e14p`（OM-1 II 移植版） | `ccwheel-5p`（默认） | `E1431900-fs1-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` | `d6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58` |
+| `e14p`（OM-1 II 移植版） | `ccwheel-b` | `E1431900-fs1-ccwheel-b.BIN`<br>`to-card-ccwheel-b/DCOLYMP/E1439999.BIN` | `6204ef3070056bb42a521f78ccdd4d3f96a44eff7b4e907e1191f88a30267b12` |
+| `e143`（原厂 OM-1 v1.9） | `ccwheel-5p`（默认） | `E1431900-e143-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` | `4b5d1cf3cf1b1495880a6d0a935ae51beb45baf1e4d27b96d429710a44659139` |
+| `e143`（原厂 OM-1 v1.9） | `ccwheel-b` | `E1431900-e143-ccwheel-b.BIN`<br>`to-card-ccwheel-b/DCOLYMP/E1439999.BIN` | `978c3c820f2fb5308384aee0b9d5ad9b4da1286be51f733372de0c029a27e4cc` |
 
 将生成的 `DCOLYMP/` 文件夹复制到格式化后的 SD 卡根目录即可按常规方式刷机。
 
@@ -61,21 +65,21 @@ python patch_firmware.py <path/to/OM1-2-PORT-VERSION.BIN>
   python patch_firmware.py <path/to/OM1-2-PORT-VERSION.BIN> --extract-only
   ```
 
-### 2. 重新汇编、注入与封包（CCWheel-5P）
+### 2. 重新汇编、注入与封包（CCWheel-5P / 双目标 `e14p | e143 | all`）
 ```bash
-# 1) 重新汇编 ccwheel_5p.s -> build/*.bin + symbols.txt，并自动同步 prebuilt.json
-bash stage3-tools/ccwheel-5p/asm_ccwheel_5p.sh
+# 1) 重新汇编 ccwheel_5p.s -> build/*.bin + symbols.txt，并自动同步 prebuilt.json 与 prebuilt_e143.json
+bash stage3-tools/ccwheel-5p/asm_ccwheel_5p.sh all   # 也支持单独传入 e14p 或 e143
 
-# 2) 构建主镜像 out-fs1/e14p-ccwheel-5p-main.bin（也可单独用 build_ccwheel_5p.py）
-python stage3-tools/ccwheel-5p/build_ccwheel_5p.py
+# 2) 构建主镜像（自动检测血统或通过 --target e14p|e143 指定）
+python stage3-tools/ccwheel-5p/build_ccwheel_5p.py --target auto --base <base-main.bin> --out <patched-main.bin>
 
 # 3) 打包刷机镜像与 SD 卡目录
-python stage3-tools/ccwheel-5p/pack_ccwheel_5p.py --template <path/to/OM1-2-PORT-VERSION.BIN>
+python stage3-tools/ccwheel-5p/pack_ccwheel_5p.py --template <path/to/BASE.BIN> --main <patched-main.bin>
 ```
-（构建 **CCWheel-B** 只需将上述路径中的 `ccwheel-5p` / `ccwheel_5p` 替换为 `ccwheel-b` / `ccwheel_b`。）
+（构建 **CCWheel-B** 只需将上述路径中的 `ccwheel-5p` / `ccwheel_5p` 替换为 `ccwheel-b` / `ccwheel_b`；`asm_ccwheel_b.sh` 同样支持 `[e14p|e143|all]`。）
 
 ### 3. `om-emu` 自动化验证（Node.js 原生即可，无需 WSL）
-在 `emulator/om-emu/` 启动 `E14P` 模拟器加载 `out-fs1/e14p-ccwheel-5p-main.bin`（或参考 [`stage3-tools/ccwheel-5p/wsl_play_5p.sh`](./stage3-tools/ccwheel-5p/wsl_play_5p.sh)），运行两阶段自动化验证：
+在 `emulator/om-emu/` 启动 `E14P`（或 `OM_EMU_MODEL=E143`）模拟器加载补丁后的主镜像，运行自动侦测目标血统的两阶段自动化验证（原版 `E143` 1.9 与重定位衍生版 `E143_EDIT` 均已通过完整 `--phase1` + 冷启动 `--phase2` 验证）：
 ```bash
 python -u -I stage3-tools/ccwheel-5p/verify_ccwheel_5p.py <port> <token> --phase1
 # 断电保存 NVRAM 并用同一 NVRAM 文件冷重启后：

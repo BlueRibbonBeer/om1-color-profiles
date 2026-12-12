@@ -2,9 +2,10 @@
 """One-command pure-Python patcher & repacker for CCWheel-5P / CCWheel-B.
 
 Requires only Python 3.8+ standard library (Windows / macOS / Linux, zero WSL).
-Supports the OM-1 II ported base (E146 -> E143 / E14P, SHA-256 9c43cf0ff5ef7a97...)
-and any compatible E14P-lineage derivative firmware (e.g. modded E1439999.BIN)
-via automatic free-cave allocation and pure-Python ELF relocation.
+Supports both:
+  - OM-1 II ported base (E146 -> E143 / E14P, SHA-256 9c43cf0ff5ef7a97...) & compatible derivatives
+  - Stock OM-1 v1.9 (E143, SHA-256 7f791611580925f3...) & compatible derivatives
+via automatic lineage detection, free-cave allocation, and pure-Python ELF relocation.
 """
 import argparse
 import hashlib
@@ -18,19 +19,39 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 PERM = [1, 3, 0, 2, 6, 4, 7, 5, 11, 10, 9, 8, 13, 14, 12, 15]
 BASE = 0x60021020
 EXPECTED_BODY_LEN = 33554368
-EXPECTED_BASE_SHA_PREFIX = '9c43cf0ff5ef7a97'
-SEC1_MIN, SEC1_MAX = 0x6030d000, 0x6034d000
-SEC2_MIN, SEC2_MAX = 0x606f7000, 0x60710000
-LINEAGE_ANCHORS = (
-    (0x6006356f, bytes.fromhex('9786831e92'), 'hookS'),
-    (0x60540c39, bytes.fromhex('f042a00bc91d'), 'hookP'),
-    (0x61048dc5, bytes.fromhex('0414a4c80aa001c806a009c9048501841cde0000'), 'hookC3DAllow'),
-    (0x611a91b2, bytes.fromhex('cff0f8fef0'), 'hookReset'),
-)
+
+LINEAGES = {
+    'e14p': {
+        'label': 'OM-1 II ported (E146->E143 / E14P)',
+        'stock_sha_prefix': '9c43cf0ff5ef7a97',
+        'end1': 0x60045f05, 'sec1_min': 0x6030d000, 'sec1_max': 0x6034d000,
+        'end2': 0x60045f0d, 'sec2_min': 0x606f7000, 'sec2_max': 0x60710000,
+        'anchors': (
+            (0x6006356f, bytes.fromhex('9786831e92'), 'hookS'),
+            (0x60540c39, bytes.fromhex('f042a00bc91d'), 'hookP'),
+            (0x61048dc5, bytes.fromhex('0414a4c80aa001c806a009c9048501841cde0000'), 'hookC3DAllow'),
+            (0x611a91b2, bytes.fromhex('cff0f8fef0'), 'hookReset'),
+        ),
+    },
+    'e143': {
+        'label': 'Stock OM-1 v1.9 (E143)',
+        'stock_sha_prefix': '7f791611580925f3',
+        'end1': 0x60045e3a, 'sec1_min': 0x602f5000, 'sec1_max': 0x6034d000,
+        'end2': 0x60045e42, 'sec2_min': 0x60714eb4, 'sec2_max': 0x60750800,
+        'anchors': (
+            (0x60062968, bytes.fromhex('9786831e92'), 'hookS'),
+            (0x6056398e, bytes.fromhex('f042a00bc91d'), 'hookP'),
+            (0x6103eab1, bytes.fromhex('0414a4c806a001c9048501841cde0000'), 'hookC3DAllow'),
+            (0x6119a120, bytes.fromhex('cff0f8fef0'), 'hookReset'),
+        ),
+    },
+}
 
 EXPECTED_OUT_SHA = {
-    'ccwheel-5p': 'd6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58',
-    'ccwheel-b':  '6204ef3070056bb42a521f78ccdd4d3f96a44eff7b4e907e1191f88a30267b12',
+    ('e14p', 'ccwheel-5p'): 'd6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58',
+    ('e14p', 'ccwheel-b'):  '6204ef3070056bb42a521f78ccdd4d3f96a44eff7b4e907e1191f88a30267b12',
+    ('e143', 'ccwheel-5p'): '4b5d1cf3cf1b1495880a6d0a935ae51beb45baf1e4d27b96d429710a44659139',
+    ('e143', 'ccwheel-b'):  '978c3c820f2fb5308384aee0b9d5ad9b4da1286be51f733372de0c029a27e4cc',
 }
 
 
@@ -62,8 +83,8 @@ def descramble_and_verify_block0(container_bytes, input_path):
         raise SystemExit(
             f'ERROR: Unexpected Block 0 geometry (load=0x{load_addr:08x}, len={body_len}, '
             f'ver=0x{ver:04x}, flags=0x{flags:04x}).\n'
-            f'Only OM-1 II ported base containers (33,554,368-byte Block 0) are supported.\n'
-            f'错误：Block 0 结构不匹配，仅支持基于 OM-1 II 移植版的 OM-1 固件容器。'
+            f'Only OM-1 v1.9 (E143) and OM-1 II ported base (E14P) 33,554,368-byte Block 0 containers are supported.\n'
+            f'错误：Block 0 结构不匹配，仅支持 OM-1 原厂 1.9 版或 OM-1 II 移植版 1.9 固件容器。'
         )
 
     head = container_bytes[0:32]
@@ -85,42 +106,50 @@ def descramble_and_verify_block0(container_bytes, input_path):
         )
 
     base_sha = hashlib.sha256(dec_bytes).hexdigest()
-    end1 = struct.unpack_from('<I', dec_bytes, 0x60045f05 - BASE)[0]
-    end2 = struct.unpack_from('<I', dec_bytes, 0x60045f0d - BASE)[0]
-    if not (SEC1_MIN <= end1 <= SEC1_MAX and SEC2_MIN <= end2 <= SEC2_MAX):
+    matched = []
+    near_miss = []
+    for name, info in LINEAGES.items():
+        end1 = struct.unpack_from('<I', dec_bytes, info['end1'] - BASE)[0]
+        end2 = struct.unpack_from('<I', dec_bytes, info['end2'] - BASE)[0]
+        if info['sec1_min'] <= end1 <= info['sec1_max'] and info['sec2_min'] <= end2 <= info['sec2_max']:
+            bad = []
+            for addr, want, aname in info['anchors']:
+                got = dec_bytes[addr - BASE:addr - BASE + len(want)]
+                if got != want:
+                    bad.append((addr, aname, got.hex(), want.hex()))
+            if not bad:
+                matched.append((name, info, end1, end2))
+            else:
+                near_miss.append((name, info['label'], bad))
+
+    if not matched:
+        if near_miss:
+            lines = []
+            for _, lbl, bad in near_miss:
+                lines.append(f'  Lineage {lbl} boundary matched, but code anchors mismatched:')
+                for a, an, g, w in bad:
+                    lines.append(f'    0x{a:08x} ({an}): got {g}, expected {w}')
+            raise SystemExit(
+                'ERROR: Code anchor mismatch (already-patched CCWheel or conflicting hooks)!\n'
+                + '\n'.join(lines) + '\n'
+                '错误：核心代码锚点不匹配（可能已打过色轮补丁，或存在无法共存的 Hook 冲突）。'
+            )
         raise SystemExit(
-            'ERROR: Incompatible firmware lineage (not an OM-1 II ported E146->E143 / E14P image)!\n'
-            f'  Block 0 SHA-256 : {base_sha}\n'
-            f'  Section ends    : END1=0x{end1:08x}, END2=0x{end2:08x}\n'
-            '  Stock OM-1 (E143), stock OM-1 II (E146), and other models are NOT supported.\n'
-            '错误：固件基线不兼容！该镜像不是基于 OM-1 II 移植版（E146 -> E143 / E14P）的 OM-1 固件\n'
-            '（原厂 OM-1、原厂 OM-1 II 或其他版本均不支持，已中止以防变砖）。'
+            'ERROR: Incompatible firmware version/lineage!\n'
+            f'  Block 0 SHA-256: {base_sha} (header ver=0x{ver:04x})\n'
+            '  Supported lineages: OM-1 II ported base (E146->E143 / E14P) and Stock OM-1 v1.9 (E143),\n'
+            '  plus their compatible derivative mods. Older OM-1 versions (1.0~1.8) and stock OM-1 II (E146) are NOT supported.\n'
+            '错误：固件版本或基线不兼容！仅支持 OM-1 原厂 1.9 版（E143）及 OM-1 II 移植版（E146->E143）及其同源衍生改版，\n'
+            '更早版本（1.0~1.8）或真机 OM-1 II 固件均不支持，已安全中止。'
         )
 
-    bad_anchors = []
-    for addr, want, name in LINEAGE_ANCHORS:
-        got = dec_bytes[addr - BASE:addr - BASE + len(want)]
-        if got != want:
-            bad_anchors.append((addr, name, got.hex(), want.hex()))
-    if bad_anchors:
-        details = '\n'.join(
-            f'  0x{a:08x} ({n}): got {g}, expected {w}' for a, n, g, w in bad_anchors
-        )
-        raise SystemExit(
-            'ERROR: E14P code anchor mismatch (incompatible version or already-patched / conflicting mod)!\n'
-            f'{details}\n'
-            '错误：关键代码锚点不匹配（可能为不兼容版本、已打过色轮补丁、或存在 Hook 冲突）。'
-        )
-
-    is_stock_base = base_sha.startswith(EXPECTED_BASE_SHA_PREFIX)
-    if is_stock_base:
-        print(f'[ok] Official OM-1 II ported base verified (load=0x{load_addr:08x} ver=0x{ver:04x} sha256={base_sha})')
-    else:
-        print(
-            f'[ok] Derived OM-1 II ported base verified (E146->E143 lineage, sha256={base_sha}, '
-            f'END1=0x{end1:08x}, END2=0x{end2:08x}) — dynamic cave relocation enabled'
-        )
-    return dec_bytes, is_stock_base
+    assert len(matched) == 1, f'Ambiguous lineage match: {[m[0] for m in matched]}'
+    lineage, info, end1, end2 = matched[0]
+    is_stock_base = base_sha.startswith(info['stock_sha_prefix'])
+    kind_desc = 'Official reference base' if is_stock_base else 'Derived compatible mod — dynamic cave relocation enabled'
+    print(f'[ok] {info["label"]} verified ({kind_desc})')
+    print(f'     ver=0x{ver:04x} END1=0x{end1:08x} END2=0x{end2:08x} sha256={base_sha}')
+    return dec_bytes, lineage, is_stock_base
 
 
 def run_patch(args):
@@ -131,10 +160,10 @@ def run_patch(args):
     with open(input_bin, 'rb') as f:
         container_bytes = f.read()
 
-    dec_bytes, is_stock_base = descramble_and_verify_block0(container_bytes, input_bin)
+    dec_bytes, lineage, is_stock_base = descramble_and_verify_block0(container_bytes, input_bin)
 
     if args.extract_only:
-        base_out = os.path.join(out_dir, 'e14p-base-main.bin')
+        base_out = os.path.join(out_dir, f'{lineage}-base-main.bin')
         with open(base_out, 'wb') as f:
             f.write(dec_bytes)
         print(f'[done] extracted base main block -> {base_out}')
@@ -146,22 +175,26 @@ def run_patch(args):
     builder = load_module(f'build_{variant_us}', os.path.join(vdir, f'build_{variant_us}.py'))
     packer = load_module(f'pack_{variant_us}', os.path.join(vdir, f'pack_{variant_us}.py'))
 
-    main_out = os.path.join(out_dir, f'e14p-{variant}-main.bin')
-    bin_out = os.path.join(out_dir, f'E1431900-fs1-{variant}.BIN')
+    if lineage == 'e14p':
+        main_out = os.path.join(out_dir, f'e14p-{variant}-main.bin')
+        bin_out = os.path.join(out_dir, f'E1431900-fs1-{variant}.BIN')
+    else:
+        main_out = os.path.join(out_dir, f'{lineage}-{variant}-main.bin')
+        bin_out = os.path.join(out_dir, f'E1431900-{lineage}-{variant}.BIN')
     card_out = os.path.join(out_dir, f'to-card-{variant}', 'DCOLYMP', 'E1439999.BIN')
 
     if args.keep_base:
-        base_path = os.path.join(out_dir, 'e14p-base-main.bin')
+        base_path = os.path.join(out_dir, f'{lineage}-base-main.bin')
         with open(base_path, 'wb') as f:
             f.write(dec_bytes)
         print(f'[info] kept base main block -> {base_path}')
-        builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt)
+        builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
     else:
         with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
-            base_path = os.path.join(tmpdir, 'e14p-base-main.bin')
+            base_path = os.path.join(tmpdir, f'{lineage}-base-main.bin')
             with open(base_path, 'wb') as f:
                 f.write(dec_bytes)
-            builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt)
+            builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
 
     _, _, out_sha, cks = packer.main(
         tpl_path=input_bin,
@@ -170,14 +203,16 @@ def run_patch(args):
         card_path=card_out,
     )
 
-    ref_sha = EXPECTED_OUT_SHA.get(variant) if is_stock_base else None
+    ref_sha = EXPECTED_OUT_SHA.get((lineage, variant)) if is_stock_base else None
     if is_stock_base and ref_sha:
         ref_status = 'EXACT MATCH' if out_sha == ref_sha else f'DIFFERS (expected {ref_sha})'
+    elif is_stock_base:
+        ref_status = 'STOCK BASE — verified self-consistent'
     else:
         ref_status = 'DERIVED BASE — verified self-consistent'
 
     print('')
-    print(f'=== Summary ({variant}) ===')
+    print(f'=== Summary ({lineage} / {variant}) ===')
     print(f'  Patched main block : {main_out}')
     print(f'  Flashable container: {bin_out}')
     print(f'  SD card image      : {card_out}')
@@ -189,9 +224,9 @@ def run_patch(args):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(
-        description='Pure-Python OM-1 (OM-1 II port base) CCWheel-5P / CCWheel-B firmware patcher.'
+        description='Pure-Python OM-1 (E143 v1.9 / E14P ported base & derivatives) CCWheel-5P / CCWheel-B firmware patcher.'
     )
-    ap.add_argument('input_bin', help='Path to baseline firmware container (OM1-2-PORT-VERSION.BIN)')
+    ap.add_argument('input_bin', help='Path to baseline or derivative firmware container (.BIN)')
     ap.add_argument(
         '--variant',
         choices=('ccwheel-5p', 'ccwheel-b'),
@@ -206,17 +241,17 @@ def parse_args(argv=None):
     ap.add_argument(
         '--extract-only',
         action='store_true',
-        help='Only descramble and verify Block 0 -> <out-dir>/e14p-base-main.bin',
+        help='Only descramble and verify Block 0 -> <out-dir>/<lineage>-base-main.bin',
     )
     ap.add_argument(
         '--keep-base',
         action='store_true',
-        help='Keep descrambled e14p-base-main.bin in --out-dir after patching',
+        help='Keep descrambled <lineage>-base-main.bin in --out-dir after patching',
     )
     ap.add_argument(
         '--prebuilt',
         action='store_true',
-        help='Force using prebuilt.json instead of stage3-tools/<variant>/build/*.bin',
+        help='Force using prebuilt JSON instead of stage3-tools/<variant>/build/*.bin',
     )
     return ap.parse_args(argv)
 

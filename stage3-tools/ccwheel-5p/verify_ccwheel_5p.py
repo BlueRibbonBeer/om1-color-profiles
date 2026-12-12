@@ -22,15 +22,44 @@ import verify_a as V
 V.ORDER = [7, 0, 1, 2, 5, 3, 6, 28, 21, 29, 30, 9, 31, 32] + list(range(11, 54)) + [61, 62, 54, 55, 56, 57, 63]
 
 WRITER, READER, GETTER = 0x603e94bd, 0x603e94a4, 0x603e63fb
-HANDLER = 0x60ba9c4f
-ACC, CACHED = 0x60463765, 0x60463822
-APP_PGET = 0x6040c4c0
-PGET, PSET, PFIND, PREAD = 0x60063401, 0x600634b2, 0x60062554, 0x60063aa1
-C3D_ALLOW = 0x61048dc5
-C3D_IMG_LOOKUP = 0x61048161
-VD_TYPE_TO_API = 0x60bb9610
-VD_PACK = 0x60b129df
-VD_CONT = 0x60b12a3c
+TARGETS = {
+    'e14p': {
+        'writer': 0x603e94bd, 'reader': 0x603e94a4, 'getter': 0x603e63fb,
+        'app_pget': 0x6040c4c0, 'pget': 0x60063401, 'pset': 0x600634b2,
+        'pfind': 0x60062554, 'pread': 0x60063aa1,
+        'c3d_allow': 0x61048dc5, 'vd_pack': 0x60b129df, 'vd_cont': 0x60b12a3c,
+        'vd_buf_off': 96, 'vd_s': 128,
+        'hook_p': 0x60540c39, 'hook_lvz': 0x6045f8ab, 'lvz_cont': 0x6045f8b8,
+        'end1': 0x60045f05, 'end1_min': 0x60349990, 'end1_max': 0x6034d000,
+        'rect_m0': 0x612cb874, 'fill_alpha': 0x61046690,
+        'probe_pcs': [0x60424ecc, 0x6042065d],
+        'hooks': (
+            (0x61048dc5, 'hookC3DAllow'), (0x60b129df, 'hookVDPack'), (0x60cc23fe, 'hookVDPack2'),
+            (0x61046648, 'hookStrokePaint'), (0x60540c39, 'hookP'), (0x60ba9c4f, 'hookM'),
+            (0x6006356f, 'hookS'), (0x60063401, 'hookG'), (0x611a4a6f, 'hookWDec'),
+            (0x611a4ae6, 'hookWInc'), (0x6045f8ab, 'hookLVZones'), (0x611a91b2, 'hookReset'),
+            (0x603f6932, 'hookRefresh'), (0x603e7f33, 'hookPostWrite'), (0x611aed43, 'hookCtor5028'),
+        ),
+    },
+    'e143': {
+        'writer': 0x603e8b4c, 'reader': 0x603e8b33, 'getter': 0x603e5bc8,
+        'app_pget': 0x60410293, 'pget': 0x600627fa, 'pset': 0x600628ab,
+        'pfind': 0x6006194d, 'pread': 0x60062e9a,
+        'c3d_allow': 0x6103eab1, 'vd_pack': 0x60b075c5, 'vd_cont': 0x60b07626,
+        'vd_buf_off': 188, 'vd_s': 252,
+        'hook_p': 0x6056398e, 'hook_lvz': 0x604681b8, 'lvz_cont': 0x604681c5,
+        'end1': 0x60045e3a, 'end1_min': 0x602f6800, 'end1_max': 0x6034d000,
+        'rect_m0': 0x612b30e4, 'fill_alpha': 0x6103c596,
+        'probe_pcs': [0x60429625, 0x604244c0],
+        'hooks': (
+            (0x6103eab1, 'hookC3DAllow'), (0x60b075c5, 'hookVDPack'), (0x60cb3a74, 'hookVDPack2'),
+            (0x6103c54e, 'hookStrokePaint'), (0x6056398e, 'hookP'), (0x60b9ce94, 'hookM'),
+            (0x60062968, 'hookS'), (0x600627fa, 'hookG'), (0x61195a51, 'hookWDec'),
+            (0x61195ac8, 'hookWInc'), (0x604681b8, 'hookLVZones'), (0x6119a120, 'hookReset'),
+            (0x603fa861, 'hookRefresh'), (0x603e7588, 'hookPostWrite'), (0x611a0348, 'hookCtor5028'),
+        ),
+    },
+}
 
 BUF = 0xa32e9800
 
@@ -78,11 +107,12 @@ def u8_signed(b):
     return [x - 256 if x > 127 else x for x in b]
 
 
-def load_live_layout(d):
-    syms, secs, base_cave, relocs = B5P.load_artifacts()
-    hb = d.read(0x60540c39, 6)
-    assert hb[0] == 0xdc, f'hookP @ 0x60540c39 not patched: {hb.hex()}'
-    live_cave_pack = (0x60540c39 + struct.unpack_from('<i', hb, 1)[0]) & 0xFFFFFFFF
+def load_live_layout(d, target):
+    tcfg = TARGETS[target]
+    syms, secs, base_cave, relocs = B5P.load_artifacts(target=target)
+    hb = d.read(tcfg['hook_p'], 6)
+    assert hb[0] == 0xdc, f'hookP @ 0x{tcfg["hook_p"]:08x} not patched: {hb.hex()}'
+    live_cave_pack = (tcfg['hook_p'] + struct.unpack_from('<i', hb, 1)[0]) & 0xFFFFFFFF
     live_cave = (base_cave + (live_cave_pack - syms['cave_pack'])) & 0xFFFFFFFF
     if live_cave != base_cave:
         print(f'[reloc] detected live .text cave at 0x{live_cave:08x} (delta +0x{live_cave - base_cave:x})', flush=True)
@@ -90,9 +120,20 @@ def load_live_layout(d):
     return syms, secs
 
 
+def detect_live_target(d):
+    if d.read(TARGETS['e14p']['hook_p'], 1) == b'\xdc' and d.read(TARGETS['e14p']['c3d_allow'], 1) != b'\x04':
+        return 'e14p'
+    if d.read(TARGETS['e143']['hook_p'], 1) == b'\xdc':
+        return 'e143'
+    if d.read(TARGETS['e14p']['hook_p'], 1) == b'\xdc':
+        return 'e14p'
+    raise SystemExit('Cannot detect patched E14P or E143 target in live emulator!')
+
+
 def main(argv):
     port, tok = int(argv[0]), argv[1]
     phase = argv[2] if len(argv) > 2 else '--phase1'
+    target = argv[3] if len(argv) > 3 else 'auto'
     d = omdbg.Dbg(port, tok, 'e146')
     c = d.c
     fails = []
@@ -117,30 +158,41 @@ def main(argv):
         print('not up')
         return 1
     d.detach()
-    L, secs = load_live_layout(d)
+    if target == 'auto':
+        target = detect_live_target(d)
+    tcfg = TARGETS[target]
+    d.body = target if target == 'e143' else 'e146'
+    if target == 'e143':
+        V.ORDER = [7, 0, 1, 2, 5, 3, 6, 28, 21, 29, 30, 9, 31, 32, 11] + list(range(33, 42)) + [16] + list(range(42, 54)) + [61, 62, 54, 55, 56, 57, 63]
+    print(f'[target] {target}', flush=True)
+    L, secs = load_live_layout(d, target)
     GUARD, ARMED, N11, ZONES = L['cm_guard'], L['cm_armed'], L['cm_node11'], L['cm_zones']
+    WRITER_ADDR, READER_ADDR = tcfg['writer'], tcfg['reader']
+    APP_PGET_ADDR = tcfg['app_pget']
+    PGET_ADDR, PFIND_ADDR, PREAD_ADDR = tcfg['pget'], tcfg['pfind'], tcfg['pread']
+    C3D_ALLOW_ADDR, VD_PACK_ADDR, VD_CONT_ADDR = tcfg['c3d_allow'], tcfg['vd_pack'], tcfg['vd_cont']
 
     def w(sid, val):
-        return d.call(WRITER, d0=0, d1=2, a0=sid, a1=val, frame=(0xA0, 12))
+        return d.call(WRITER_ADDR, d0=0, d1=2, a0=sid, a1=val, frame=(0xA0, 12))
 
     def r(sid):
         return s16(d.setting(sid))
 
     def pget(i, part=0, obj=0):
-        res = d.call(PGET, d0=i, d1=part, a0=obj, limit=100000, frame=(0, 12))
+        res = d.call(PGET_ADDR, d0=i, d1=part, a0=obj, limit=100000, frame=(0xc0, 12))
         return s32(hitreg(res, 'd0'))
 
     def app_pget(i, part=0):
-        res = d.call(APP_PGET, d0=i, d1=part, a0=0, limit=100000, frame=(0, 4))
+        res = d.call(APP_PGET_ADDR, d0=i, d1=part, a0=0, limit=100000, frame=(0, 4))
         return s32(hitreg(res, 'd0'))
 
     def pobj(i):
-        res = d.call(PFIND, d0=i, limit=50000, frame=(0, 20))
+        res = d.call(PFIND_ADDR, d0=i, limit=50000, frame=(0x80, 20))
         a0 = hitreg(res, 'a0')
         return a0, (d.u32s(a0 + 4, 1)[0] if a0 else 0)
 
     def pread(i, part=0):
-        res = d.call(PREAD, d0=i, d1=part, a0=pobj(i)[1], limit=50000, frame=(0, 12))
+        res = d.call(PREAD_ADDR, d0=i, d1=part, a0=pobj(i)[1], limit=50000, frame=(0xc0, 12))
         return s32(hitreg(res, 'd0'))
 
     def flag(a):
@@ -149,10 +201,12 @@ def main(argv):
     def flags():
         return {'armed': flag(ARMED), 'node11': flag(N11), 'guard': flag(GUARD)}
 
-    def vd_read(S=128):
+    def vd_read():
+        S = tcfg['vd_s']
+        buf_off = tcfg['vd_buf_off']
         sp_top = hitreg(d.call(L['cc2_fill'], a0=BUF, frame=(0, 4), limit=200000), 'sp')
-        res = d.dbg({'op': 'call', 'fn': hex(VD_PACK), 'frame': [0, S], 'stops': [hex(VD_CONT)],
-                     'read': [[sp_top - S + 96, 13]], 'limit': 200000})
+        res = d.dbg({'op': 'call', 'fn': hex(VD_PACK_ADDR), 'frame': [0, S], 'stops': [hex(VD_CONT_ADDR)],
+                     'read': [[sp_top - S + buf_off, 13]], 'limit': 200000})
         rr = res.get('result', res)
         b = bytes.fromhex(rr['reads'][0]['hex']) if rr.get('reads') else b''
         req_z = u8_signed(d.read(BUF + 252, 12))
@@ -160,25 +214,23 @@ def main(argv):
 
     if phase == '--phase1':
         print('=== PHASE 1: live verification + NVRAM setup ===', flush=True)
-        for addr, sec in ((0x61048dc5, 'hookC3DAllow'), (0x60b129df, 'hookVDPack'), (0x60cc23fe, 'hookVDPack2'),
-                          (0x61046648, 'hookStrokePaint'), (0x60540c39, 'hookP'), (0x60ba9c4f, 'hookM'),
-                          (0x6006356f, 'hookS'), (0x60063401, 'hookG'), (0x611a4a6f, 'hookWDec'),
-                          (0x611a4ae6, 'hookWInc'), (0x6045f8ab, 'hookLVZones'), (0x611a91b2, 'hookReset'),
-                          (0x603f6932, 'hookRefresh'), (0x603e7f33, 'hookPostWrite'), (0x611aed43, 'hookCtor5028')):
+        for addr, sec in tcfg['hooks']:
             blob = secs[sec]
             got = d.read(addr, len(blob))
             check('%s at 0x%08x' % (sec, addr), got == blob)
-        end1 = struct.unpack('<I', d.read(0x60045f05, 4))[0]
-        check('section end word 1 in 0x60349990..0x6034d000', 0x60349990 <= end1 <= 0x6034d000, hex(end1))
-        check('cc2_rect_m0_lcd (384x384 @ 368,112)', d.read(0x612cb874, 8) == struct.pack('<4H', 384, 384, 368, 112))
-        check('cc2_fill_alpha_020 (0.2f)', d.read(0x61046690, 4) == struct.pack('<f', 0.2))
+        end1 = struct.unpack('<I', d.read(tcfg['end1'], 4))[0]
+        check('section end word 1 in 0x%08x..0x%08x' % (tcfg['end1_min'], tcfg['end1_max']),
+              tcfg['end1_min'] <= end1 <= tcfg['end1_max'], hex(end1))
+        check('cc2_rect_m0_lcd (384x384 @ 368,112)', d.read(tcfg['rect_m0'], 8) == struct.pack('<4H', 384, 384, 368, 112))
+        check('cc2_fill_alpha_020 (0.2f)', d.read(tcfg['fill_alpha'], 4) == struct.pack('<f', 0.2))
 
-        allow_res = {k: hitreg(d.call(C3D_ALLOW, d0=k, frame=(0, 0), limit=20000), 'd0') for k in (0, 1, 2, 3, 9)}
+        allow_res = {k: hitreg(d.call(C3D_ALLOW_ADDR, d0=k, frame=(0, 0), limit=20000), 'd0') for k in (0, 1, 2, 3, 9)}
         check('C3D_ALLOW allows {0,1,2,9} rejects {3}',
               allow_res[0] == 1 and allow_res[1] == 1 and allow_res[2] == 1 and allow_res[9] == 1 and allow_res[3] == 0,
               allow_res)
 
         a = V.Inst(port, tok)
+        a.d.body = d.body
         check('goto Picture Mode page', a.goto_pm(), a.state())
 
         print('--- Step 1: Dial all 5 profiles, check Sharpness/Contrast rows & 5028 wheel ---', flush=True)
@@ -208,16 +260,21 @@ def main(argv):
                   (s_after_inc, s_eff, c_after_dec, c_eff))
 
             # Row 3: Wheel (5028)
-            d.probe(pcs=[0x60424ecc, 0x6042517a, 0x6042065d])
+            p_vd, p_api2 = tcfg['probe_pcs']
+            d.probe(pcs=[p_vd, p_api2])
             d.hits(20000)
             c.key('down'); time.sleep(1.3)
             dhits = d.hits(20000).get('hits', [])
             d.detach()
-            got_vd = any(hitreg(x, 'pc') == 0x60424ecc and hitreg(x, 'd0') == 5 for x in dhits) and any(hitreg(x, 'pc') == 0x6042065d and hitreg(x, 'd0') == 2 for x in dhits)
-            live_rect = struct.unpack('<12H', d.read(0xa341ecc4, 24))
+            got_vd = any(hitreg(x, 'pc') == p_vd and hitreg(x, 'd0') == 5 for x in dhits) and any(hitreg(x, 'pc') == p_api2 and hitreg(x, 'd0') == 2 for x in dhits)
+            rect_ok = True
+            live_rect = None
+            if target == 'e14p':
+                live_rect = struct.unpack('<12H', d.read(0xa341ecc4, 24))
+                rect_ok = (live_rect[4:8] == (384, 384, 368, 112))
             check('  %d DOWN x3 enters 1.5x C3D wheel and KEEPS 111=%d' % (m, m),
-                  got_vd and live_rect[4:8] == (384, 384, 368, 112) and d.setting(111) == m,
-                  (got_vd, live_rect[4:8], d.setting(111)))
+                  got_vd and rect_ok and d.setting(111) == m,
+                  (got_vd, live_rect[4:8] if live_rect else None, d.setting(111)))
 
             # Quick dial test inside wheel on Profile 1 (54) and Myset4 (57)
             if m in (54, 57):
@@ -231,7 +288,7 @@ def main(argv):
                       r(615) == 11 and z11_val != 0 and z11_val == z11_prop == z11_cache
                       and d.setting(111) == m and r(902) == info['p902'] and r(967) == info['p967'],
                       (r(615), z11_val, z11_prop, z11_cache, d.setting(111), r(902), r(967)))
-            c.key('ok'); time.sleep(0.8)
+            a.key('ok')
             a.goto_pm()
 
         print('--- Step 2: Populate 5 distinct 12-zone + Sharp/Contrast patterns & verify live isolation ---', flush=True)
@@ -283,7 +340,7 @@ def main(argv):
               and r(904) == EXPECTED_PATTERNS[55]['sharp'] and r(907) == EXPECTED_PATTERNS[55]['contrast']
               and other_ok,
               (z55[:4], other_ok, r(904), r(907)))
-        c.key('ok'); time.sleep(0.7)
+        a.key('ok')
 
         # Re-populate Profile 2 (55), then switch to Profile 4 (57) and cycle Menu->OK to flush NVRAM cleanly
         for i, z in enumerate(EXPECTED_PATTERNS[55]['zones']):
@@ -324,8 +381,8 @@ def main(argv):
               and r(383) == 0 and r(690) == 0 and r(382) == 0,
               (pget(38017, 0), flags(), pread(63153, 0), p_z[:4], c_z[:4], r(7), r(8)))
         d.write(BUF, 'aa' * 12)
-        lv_boot = d.dbg({'op': 'call', 'fn': hex(0x6045f8ab), 'regs': {'a0': BUF, 'a2': 0x12345678},
-                         'frame': [0, 0], 'stops': [hex(0x6045f8b8)], 'read': [[BUF, 12]], 'limit': 20000})
+        lv_boot = d.dbg({'op': 'call', 'fn': hex(tcfg['hook_lvz']), 'regs': {'a0': BUF, 'a2': 0x12345678},
+                         'frame': [0, 0], 'stops': [hex(tcfg['lvz_cont'])], 'read': [[BUF, 12]], 'limit': 20000})
         lv_bytes = bytes.fromhex((lv_boot.get('result', lv_boot))['reads'][0]['hex'])
         check('cold boot LV 2948B packet receives Profile 4 12 zones without dialing',
               u8_signed(lv_bytes) == p4_pat['zones'], u8_signed(lv_bytes))
@@ -343,6 +400,7 @@ def main(argv):
 
         print('--- Mode ring & leaving to stock mode ---', flush=True)
         a = V.Inst(port, tok)
+        a.d.body = d.body
         a.goto_pm()
         n1 = a.select(1)
         check('leaving 57 -> 1 (Natural) releases engine to stock node 2',

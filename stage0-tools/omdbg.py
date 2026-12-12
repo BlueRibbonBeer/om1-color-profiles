@@ -16,7 +16,7 @@ import urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cp2-tools'))
 import om                                    # noqa: E402
 
-GETTER = {'e146': 0x603e63fb, 'e147': 0x603f0111}
+GETTER = {'e143': 0x603e5bc8, 'e146': 0x603e63fb, 'e147': 0x603f0111}
 
 
 class Dbg:

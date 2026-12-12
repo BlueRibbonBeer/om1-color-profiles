@@ -1,8 +1,8 @@
 #!/bin/bash
-# CCWheel-B: assemble + link (--emit-relocs) + split hook sections, export symbols/relocs, and refresh prebuilt.json.
+# CCWheel-B: assemble + link (--emit-relocs) for target [e14p|e143|all] and refresh prebuilt JSONs.
 set -u
-W=/tmp/ccwheel_b
 SRC="$(cd "$(dirname "$0")" && pwd)"
+TARGET_ARG="${1:-e14p}"
 
 if [ -n "${MN10300_BINUTILS:-}" ] && [ -x "$MN10300_BINUTILS/gas/as-new" ]; then
   AS="$MN10300_BINUTILS/gas/as-new"
@@ -35,30 +35,43 @@ elif command -v mn10300-elf-as >/dev/null 2>&1; then
 else
   echo "ERROR: MN10300/AM33 GNU binutils not found." >&2
   echo "Install am33_2.0-linux-gnu / mn10300-elf binutils or set MN10300_BINUTILS=<build-dir>." >&2
-  echo "Note: end users do NOT need this script; run 'python patch_firmware.py <OM1-2-PORT-VERSION.BIN> --variant ccwheel-b' directly." >&2
+  echo "Note: end users do NOT need this script; run 'python patch_firmware.py <firmware.BIN> --variant ccwheel-b' directly." >&2
   exit 1
 fi
 
-rm -rf "$W" && mkdir -p "$W/build"
-cp "$SRC/ccwheel_b.s" "$SRC/ccwheel_b.ld" "$W/" || exit 1
-cd "$W" || exit 1
-"$AS" -o x.o ccwheel_b.s || { echo "AS FAILED"; exit 1; }
-"$LD" --emit-relocs -T ccwheel_b.ld -o x.elf x.o || { echo "LD FAILED"; exit 1; }
-for s in hookC3DAllow hookVDPack hookVDPack2 hookStrokePaint hookP hookM hookS hookG hookWDec hookWInc hookLVZones hookReset text; do
-  "$OBJCOPY" -O binary -j ".$s" x.elf "build/$s.bin" || { echo "OBJCOPY $s FAILED"; exit 1; }
-done
-"$OBJDUMP" -d x.elf > build/ccwheel_b.dis.txt 2>&1
-"$NM" -n x.elf > build/symbols.txt 2>&1
-"$READELF" -r x.elf > build/relocs.txt 2>&1 || { echo "READELF FAILED"; exit 1; }
+build_one() {
+  local T="$1"
+  local W="/tmp/ccwheel_b_$T"
+  local LD_FILE="ccwheel_b.ld"
+  local AS_FLAGS=""
+  local PRE_NAME="prebuilt.json"
+  local OUT_SUB="$SRC/build"
+  if [ "$T" = "e143" ]; then
+    LD_FILE="ccwheel_b_e143.ld"
+    AS_FLAGS="--defsym TARGET_E143=1"
+    PRE_NAME="prebuilt_e143.json"
+    OUT_SUB="$SRC/build/e143"
+  fi
+  rm -rf "$W" && mkdir -p "$W/build"
+  cp "$SRC/ccwheel_b.s" "$SRC/$LD_FILE" "$W/" || exit 1
+  cd "$W" || exit 1
+  "$AS" $AS_FLAGS -o x.o ccwheel_b.s || { echo "AS ($T) FAILED"; exit 1; }
+  "$LD" --emit-relocs -T "$LD_FILE" -o x.elf x.o || { echo "LD ($T) FAILED"; exit 1; }
+  for s in hookC3DAllow hookVDPack hookVDPack2 hookStrokePaint hookP hookM hookS hookG hookWDec hookWInc hookLVZones hookReset text; do
+    "$OBJCOPY" -O binary -j ".$s" x.elf "build/$s.bin" || { echo "OBJCOPY $s ($T) FAILED"; exit 1; }
+  done
+  "$OBJDUMP" -d x.elf > build/ccwheel_b.dis.txt 2>&1
+  "$NM" -n x.elf > build/symbols.txt 2>&1
+  "$READELF" -r x.elf > build/relocs.txt 2>&1 || { echo "READELF ($T) FAILED"; exit 1; }
 
-if command -v python3 >/dev/null 2>&1; then
-  python3 - "$SRC" "$W/build" <<'PYEOF'
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$SRC" "$W/build" "$LD_FILE" "$PRE_NAME" "$T" <<'PYEOF'
 import hashlib, json, os, re, sys
 
-src, bdir = sys.argv[1], sys.argv[2]
-ld_txt = open(os.path.join(src, 'ccwheel_b.ld'), encoding='utf-8').read()
+src, bdir, ld_file, pre_name, tname = sys.argv[1:]
+ld_txt = open(os.path.join(src, ld_file), encoding='utf-8').read()
 m_cave = re.search(r'\.text\s+(0x[0-9a-fA-F]+)', ld_txt)
-assert m_cave, 'cannot find .text address in ccwheel_b.ld'
+assert m_cave, f'cannot find .text address in {ld_file}'
 base_cave = int(m_cave.group(1), 16)
 
 sec_vmas = {'text': base_cave}
@@ -113,24 +126,32 @@ with open(os.path.join(bdir, 'relocs.json'), 'w', encoding='utf-8', newline='\n'
 
 doc = {
     'schema': 1,
-    'target': 'ccwheel-b',
-    'base_sha256_prefix': '9c43cf0ff5ef7a97',
+    'target': f'ccwheel-b-{tname}',
+    'base_sha256_prefix': '9c43cf0ff5ef7a97' if tname == 'e14p' else '7f791611580925f3',
     'base_cave': f'0x{base_cave:08x}',
     'cave_align': 16,
     'sources_sha256': {
         fn: hashlib.sha256(open(os.path.join(src, fn), 'rb').read()).hexdigest()
-        for fn in ('ccwheel_b.s', 'ccwheel_b.ld')
+        for fn in ('ccwheel_b.s', ld_file)
     },
     'symbols': syms,
     'relocs': relocs,
     'sections': sections,
 }
-with open(os.path.join(src, 'prebuilt.json'), 'w', encoding='utf-8', newline='\n') as f:
+with open(os.path.join(src, pre_name), 'w', encoding='utf-8', newline='\n') as f:
     json.dump(doc, f, indent=2)
     f.write('\n')
-print(f'updated {os.path.join(src, "prebuilt.json")} ({len(relocs)} relocs)')
+print(f'updated {os.path.join(src, pre_name)} ({len(relocs)} relocs)')
 PYEOF
-fi
+  fi
 
-rm -rf "$SRC/build" && mkdir -p "$SRC/build" && cp build/*.bin build/ccwheel_b.dis.txt build/symbols.txt build/relocs.txt build/relocs.json "$SRC/build/"
-ls -la build/*.bin | awk '{print $5, $9}'
+  mkdir -p "$OUT_SUB" && cp build/*.bin build/ccwheel_b.dis.txt build/symbols.txt build/relocs.txt build/relocs.json "$OUT_SUB/"
+  ls -la build/*.bin | awk '{print $5, $9}'
+}
+
+if [ "$TARGET_ARG" = "all" ]; then
+  build_one e14p || exit 1
+  build_one e143 || exit 1
+else
+  build_one "$TARGET_ARG" || exit 1
+fi
