@@ -37,6 +37,8 @@ DATA_CAVE, DATA_CAVE_LEN = 0x603106e0, 3776
 END1 = 0x60045f05
 END1_OLD, END1_NEW = 0x6030d000, 0x60349990
 END2 = 0x60045f0d
+SEC1_MIN, SEC1_MAX = 0x6030d000, 0x6034d000
+SEC2_MIN, SEC2_MAX = 0x606f7000, 0x60710000
 
 NEW = [54, 55, 56, 57]
 RECS_NEW = {
@@ -100,6 +102,7 @@ def _check_sources_freshness(sources_sha):
 def load_artifacts(use_prebuilt=False):
     sym_file = os.path.join(BDIR, 'symbols.txt')
     text_file = os.path.join(BDIR, 'text.bin')
+    rel_file = os.path.join(BDIR, 'relocs.json')
     if not use_prebuilt and os.path.isfile(sym_file) and os.path.isfile(text_file):
         syms = {}
         with open(sym_file, encoding='utf-8') as f:
@@ -110,7 +113,12 @@ def load_artifacts(use_prebuilt=False):
         secs = {'text': open(text_file, 'rb').read()}
         for _, (sec, _) in SITES.items():
             secs[sec] = open(os.path.join(BDIR, sec + '.bin'), 'rb').read()
-        return syms, secs
+        base_cave, relocs = CAVE, []
+        if os.path.isfile(rel_file):
+            rmeta = json.load(open(rel_file, encoding='utf-8'))
+            base_cave = int(rmeta['base_cave'], 0)
+            relocs = rmeta['relocs']
+        return syms, secs, base_cave, relocs
 
     pre_file = os.path.join(HERE, 'prebuilt.json')
     if not os.path.isfile(pre_file):
@@ -120,7 +128,62 @@ def load_artifacts(use_prebuilt=False):
     _check_sources_freshness(doc.get('sources_sha256', {}))
     syms = {k: int(v, 0) if isinstance(v, str) else int(v) for k, v in doc['symbols'].items()}
     secs = {k: bytes.fromhex(v) for k, v in doc['sections'].items()}
-    return syms, secs
+    base_cave = int(doc.get('base_cave', hex(CAVE)), 0)
+    relocs = doc.get('relocs', [])
+    return syms, secs, base_cave, relocs
+
+
+def find_free_cave(data, size, preferred_addr, align=4, mod_phase=0, reserved=()):
+    """Find a free 0xFF-filled ROM cave without overlapping reserved intervals."""
+    def overlaps(a, b):
+        return any(not (b <= rs or a >= re_) for rs, re_ in reserved)
+
+    def is_free(a):
+        if a < BASE or a + size > BASE + len(data) or overlaps(a, a + size):
+            return False
+        o = a - BASE
+        return data[o:o + size] == b'\xff' * size
+
+    if preferred_addr % align == mod_phase and is_free(preferred_addr):
+        return preferred_addr
+
+    for rlo, rhi in ((SEC1_MIN, SEC1_MAX), (SEC2_MIN, SEC2_MAX)):
+        sub = data[rlo - BASE:rhi - BASE]
+        for m in re.finditer(rb'\xff+', sub):
+            run_lo = rlo + m.start()
+            run_hi = rlo + m.end()
+            cand = run_lo + ((mod_phase - (run_lo % align)) % align)
+            while cand + size <= run_hi:
+                hit = False
+                for rs, re_ in reserved:
+                    if not (cand + size <= rs or cand >= re_):
+                        cand = re_ + ((mod_phase - (re_ % align)) % align)
+                        hit = True
+                        break
+                if not hit:
+                    return cand
+    raise SystemExit(f'No free {size}-byte 0xFF cave in ROM sections 1/2 (align={align}, phase={mod_phase})')
+
+
+def relocate_artifacts(syms, secs, base_cave, new_cave, relocs):
+    """Shift .text cave and update all 32-bit relocations + symbols."""
+    if new_cave == base_cave:
+        return syms, secs
+    if not relocs:
+        raise SystemExit('Cannot relocate .text cave: relocation table missing (re-run asm_ccwheel_5p.sh).')
+    delta = new_cave - base_cave
+    if delta % 16 != 0:
+        raise SystemExit(f'Cave relocation delta 0x{delta:x} is not 16-byte aligned')
+    text_len = len(secs['text'])
+    rel_secs = {k: bytearray(v) for k, v in secs.items()}
+    for sec, off, sign in relocs:
+        val = struct.unpack_from('<I', rel_secs[sec], off)[0]
+        struct.pack_into('<I', rel_secs[sec], off, (val + sign * delta) & 0xFFFFFFFF)
+    new_syms = {
+        k: ((v + delta) & 0xFFFFFFFF) if (base_cave <= v < base_cave + text_len) else v
+        for k, v in syms.items()
+    }
+    return new_syms, {k: bytes(v) for k, v in rel_secs.items()}
 
 
 def patch_exact(data, addr, expected, new_bytes, label):
@@ -187,9 +250,21 @@ def build_pmode_extensions(img):
     for desc_site, tbl in M.PM_PAGE:
         assert R(desc_site, 4) == struct.pack('<HH', 111, NV) and u32(desc_site + 4) == tbl
         assert struct.unpack('<HH', R(desc_site + 8, 4)) == (0x60c, 13) and u32(desc_site + 12) == tbl + 12 * NV
+        pat = struct.pack('<HHIHHI', 111, NV, tbl, 0x60c, 13, tbl + 12 * NV)
+        desc_sites, pos = [], 0
+        while True:
+            idx = img.find(pat, pos)
+            if idx < 0:
+                break
+            desc_sites.append(BASE + idx)
+            pos = idx + 1
+        assert desc_site in desc_sites
+        if len(desc_sites) > 1:
+            extra = [hex(x) for x in desc_sites if x != desc_site]
+            print(f'PM_PAGE 0x{tbl:08x}: updating {len(desc_sites)} descriptors (relocated: {extra})')
         pr = rows(tbl, NV, '<3I')
         assert [r[0] for r in pr] == vals
-        PAGE.append((desc_site, tbl, pr))
+        PAGE.append((desc_sites, tbl, pr))
     want(0x614f0418, '6f00280030db4e610c060d00')
     want(0x6154c174, '6f002800849c54610c060d00')
 
@@ -366,12 +441,13 @@ def build_pmode_extensions(img):
     edits[M.CAR_PM_COUNT + 1] = bytes([NE])
 
     # Group F
-    for desc_site, tbl, pr in PAGE:
+    for desc_sites, tbl, pr in PAGE:
         icon_of = {r[0]: r[1] for r in pr}
         new_page = pr[:INS] + [(v, icon_of[M.V_COLOR_CREATOR], pr[0][2]) for v in NEW] + pr[INS:]
         page_addr = put(b''.join(struct.pack('<3I', *r) for r in new_page), 'PM page table 44x12B')
-        edits[desc_site + 2] = struct.pack('<H', NE)
-        set_u32(desc_site + 4, page_addr)
+        for ds in desc_sites:
+            edits[ds + 2] = struct.pack('<H', NE)
+            set_u32(ds + 4, page_addr)
 
     # Group H
     av_new = av1 + [(v, AVAIL[v]) for v in NEW]
@@ -440,18 +516,22 @@ def build_pmode_extensions(img):
 def main(src_path=None, dst_path=None, use_prebuilt=False):
     src = src_path or SRC
     dst = dst_path or DST
-    syms, secs = load_artifacts(use_prebuilt=use_prebuilt)
-    slot2_id_tab = syms['slot2_id_tab']
-    stub_color5p = syms['stub_color5p']
+    syms, secs, base_cave, relocs = load_artifacts(use_prebuilt=use_prebuilt)
 
     raw = open(src, 'rb').read()
     sha = hashlib.sha256(raw).hexdigest()
-    if not sha.startswith(SRC_SHA) or len(raw) != BODY:
-        raise SystemExit(f'unexpected base image: {sha} len={len(raw)}')
-    if struct.unpack_from('<I', raw, END1 - BASE)[0] != END1_OLD:
-        raise SystemExit('section end word 1 is not the official value')
-    if struct.unpack_from('<I', raw, END2 - BASE)[0] != 0x606f7000:
-        raise SystemExit('section end word 2 is not the official value')
+    if len(raw) != BODY:
+        raise SystemExit(f'unexpected base image length: len={len(raw)} != {BODY}')
+    cur_end1 = struct.unpack_from('<I', raw, END1 - BASE)[0]
+    cur_end2 = struct.unpack_from('<I', raw, END2 - BASE)[0]
+    if not (SEC1_MIN <= cur_end1 <= SEC1_MAX):
+        raise SystemExit(f'section end word 1 (0x{cur_end1:08x}) outside E14P bounds 0x{SEC1_MIN:08x}..0x{SEC1_MAX:08x}')
+    if not (SEC2_MIN <= cur_end2 <= SEC2_MAX):
+        raise SystemExit(f'section end word 2 (0x{cur_end2:08x}) outside E14P bounds 0x{SEC2_MIN:08x}..0x{SEC2_MAX:08x}')
+    if sha.startswith(SRC_SHA):
+        print(f'[ok] base image matches official E14P reference ({sha[:16]}...)')
+    else:
+        print(f'[ok] derived E14P base image ({sha[:16]}..., END1=0x{cur_end1:08x}, END2=0x{cur_end2:08x})')
 
     pm_edits = build_pmode_extensions(raw)
     data = bytearray(raw)
@@ -461,42 +541,61 @@ def main(src_path=None, dst_path=None, use_prebuilt=False):
         o = addr - BASE
         data[o:o + len(val)] = val
 
-    # 2. H2 tables in 0x603106e0 data cave
-    if bytes(data[DATA_CAVE - BASE:DATA_CAVE - BASE + DATA_CAVE_LEN]) != b'\xff' * DATA_CAVE_LEN:
-        raise SystemExit('data cave 0x603106e0 is not free')
-
-    blob = bytearray()
-    where = {}
-
-    def put_data(key, dbytes, align=4):
-        while len(blob) % align:
-            blob.append(0)
-        where[key] = DATA_CAVE + len(blob)
-        blob.extend(dbytes)
-
-    jump = [struct.unpack_from('<I', raw, JUMP - BASE + 4 * i)[0] for i in range(JUMP_N)]
-    jump += [stub_color5p] * len(NEW)
-    jump[21] = stub_color5p
-    put_data('jump', b''.join(struct.pack('<I', v) for v in jump))
-
-    def pairs(base, n):
-        return [struct.unpack_from('<II', raw, base - BASE + 8 * i) for i in range(n)]
-
-    def u16s(base, n):
-        return list(struct.unpack_from('<%dH' % n, raw, base - BASE))
-
+    # 2. Allocate DATA_CAVE (preferred 0x603106e0) and .text cave (preferred 0x6030f05b) dynamically
     modes5 = [21, 54, 55, 56, 57]
-    put_data('sharp', b''.join(struct.pack('<II', *p) for p in pairs(T_SHARP, T_SHARP_N) + [(m, COLOR5P_SHARP[m]) for m in modes5]))
-    put_data('contrast', b''.join(struct.pack('<II', *p) for p in pairs(T_CONTRAST, T_CONTRAST_N) + [(m, COLOR5P_CONTRAST[m]) for m in modes5]))
-    c_old = u16s(TAB_C, TAB_C_N)
-    b_old = u16s(TAB_B, TAB_B_N)
-    if any(i in c_old or i in b_old for i in H2_NEW_IDS):
-        raise SystemExit('duplicate ID in tabB/tabC')
-    put_data('tabC', struct.pack('<%dH' % (TAB_C_N + len(H2_NEW_IDS)), *(c_old + H2_NEW_IDS)), 2)
-    put_data('tabB', struct.pack('<%dH' % (TAB_B_N + len(H2_NEW_IDS)), *(b_old + H2_NEW_IDS)), 2)
-    assert len(blob) <= DATA_CAVE_LEN, f'data cave overflow {len(blob)} > {DATA_CAVE_LEN}'
-    data[DATA_CAVE - BASE:DATA_CAVE - BASE + len(blob)] = blob
-    print(f'H2 data cave 0x{DATA_CAVE:08x}: {len(blob)} / {DATA_CAVE_LEN} B (stub_color5p=0x{stub_color5p:08x})')
+
+    def build_h2_blob(data_cave_addr, stub_addr):
+        blob = bytearray()
+        where = {}
+
+        def put_data(key, dbytes, align=4):
+            while len(blob) % align:
+                blob.append(0)
+            where[key] = data_cave_addr + len(blob)
+            blob.extend(dbytes)
+
+        jump = [struct.unpack_from('<I', raw, JUMP - BASE + 4 * i)[0] for i in range(JUMP_N)]
+        jump += [stub_addr] * len(NEW)
+        jump[21] = stub_addr
+        put_data('jump', b''.join(struct.pack('<I', v) for v in jump))
+
+        def pairs(base, n):
+            return [struct.unpack_from('<II', raw, base - BASE + 8 * i) for i in range(n)]
+
+        def u16s(base, n):
+            return list(struct.unpack_from('<%dH' % n, raw, base - BASE))
+
+        put_data('sharp', b''.join(struct.pack('<II', *p) for p in pairs(T_SHARP, T_SHARP_N) + [(m, COLOR5P_SHARP[m]) for m in modes5]))
+        put_data('contrast', b''.join(struct.pack('<II', *p) for p in pairs(T_CONTRAST, T_CONTRAST_N) + [(m, COLOR5P_CONTRAST[m]) for m in modes5]))
+        c_old = u16s(TAB_C, TAB_C_N)
+        b_old = u16s(TAB_B, TAB_B_N)
+        if any(i in c_old or i in b_old for i in H2_NEW_IDS):
+            raise SystemExit('duplicate ID in tabB/tabC')
+        put_data('tabC', struct.pack('<%dH' % (TAB_C_N + len(H2_NEW_IDS)), *(c_old + H2_NEW_IDS)), 2)
+        put_data('tabB', struct.pack('<%dH' % (TAB_B_N + len(H2_NEW_IDS)), *(b_old + H2_NEW_IDS)), 2)
+        return blob, where
+
+    probe_blob, _ = build_h2_blob(DATA_CAVE, 0)
+    data_cave_addr = find_free_cave(data, len(probe_blob), DATA_CAVE, align=4, mod_phase=DATA_CAVE % 4)
+    text_cave_addr = find_free_cave(
+        data,
+        len(secs['text']),
+        base_cave,
+        align=16,
+        mod_phase=base_cave % 16,
+        reserved=[(data_cave_addr, data_cave_addr + len(probe_blob))],
+    )
+    if text_cave_addr != base_cave:
+        print(f'[reloc] 0x{base_cave:08x} occupied; relocating .text cave -> 0x{text_cave_addr:08x}')
+        syms, secs = relocate_artifacts(syms, secs, base_cave, text_cave_addr, relocs)
+
+    slot2_id_tab = syms['slot2_id_tab']
+    stub_color5p = syms['stub_color5p']
+
+    blob, where = build_h2_blob(data_cave_addr, stub_color5p)
+    assert len(blob) == len(probe_blob)
+    data[data_cave_addr - BASE:data_cave_addr - BASE + len(blob)] = blob
+    print(f'H2 data cave 0x{data_cave_addr:08x}: {len(blob)} B (end 0x{data_cave_addr + len(blob):08x}, stub_color5p=0x{stub_color5p:08x})')
 
     patch_exact(data, 0x611ae228, bytes.fromhex('a035'), bytes.fromhex('a039'), 'pm_row_cmp_57')
     patch_exact(data, 0x611ae22f, struct.pack('<I', JUMP), struct.pack('<I', where['jump']), 'pm_row_jump_ptr')
@@ -529,16 +628,12 @@ def main(src_path=None, dst_path=None, use_prebuilt=False):
         data[o:o + len(stock)] = hblob
         print(f'0x{addr:08x} ({sec}): {stock.hex()} -> {hblob.hex()}')
 
-    # 4. .text cave at 0x6030f05b (must end strictly before 0x603106e0)
+    # 4. .text cave at text_cave_addr
     code = secs['text']
-    max_code = DATA_CAVE - CAVE
-    if len(code) > max_code:
-        raise SystemExit(f'.text {len(code)} B overflows DATA_CAVE boundary {max_code} B!')
-    c = CAVE - BASE
-    if bytes(data[c:c + len(code)]) != b'\xff' * len(code):
-        raise SystemExit('.text cave 0x6030f05b is not all 0xFF')
+    c = text_cave_addr - BASE
+    assert data[c:c + len(code)] == b'\xff' * len(code)
     data[c:c + len(code)] = code
-    print(f'.text cave 0x{CAVE:08x}: {len(code)} B (end 0x{CAVE + len(code):08x}, margin {max_code - len(code)} B before 0x{DATA_CAVE:08x})')
+    print(f'.text cave 0x{text_cave_addr:08x}: {len(code)} B (end 0x{text_cave_addr + len(code):08x})')
 
     # 5. C3D wheel data patches (from ccwheel-b)
     patch_exact(data, 0x612cb204, b'\x00' * 8, struct.pack('<II', 0x612cb1e0, 1), 'slot2_atlas_ptr')
@@ -563,9 +658,24 @@ def main(src_path=None, dst_path=None, use_prebuilt=False):
     patch_exact(data, 0x61519120, sw_old, sw_new, 'swatch_tab_pmstrip')
     patch_exact(data, 0x61602898, sw_old, sw_new, 'swatch_tab_liveinfo')
 
-    # 6. Section 1 end word
-    struct.pack_into('<I', data, END1 - BASE, END1_NEW)
-    print(f'section end word 1: 0x{END1_OLD:08x} -> 0x{END1_NEW:08x}')
+    # 6. Section 1 & 2 end words
+    sec1_ends = [a + sz for a, sz in ((data_cave_addr, len(blob)), (text_cave_addr, len(code))) if SEC1_MIN <= a < SEC1_MAX]
+    sec2_ends = [a + sz for a, sz in ((data_cave_addr, len(blob)), (text_cave_addr, len(code))) if SEC2_MIN <= a < SEC2_MAX]
+    if sec1_ends:
+        sec1_used = max(sec1_ends)
+        if cur_end1 == END1_OLD and sec1_used <= END1_NEW:
+            new_end1 = END1_NEW
+        else:
+            new_end1 = max(cur_end1, (sec1_used + 0xFF) & ~0xFF)
+        assert new_end1 <= SEC1_MAX, f'Section 1 end overflow: 0x{new_end1:08x}'
+        struct.pack_into('<I', data, END1 - BASE, new_end1)
+        print(f'section end word 1: 0x{cur_end1:08x} -> 0x{new_end1:08x}')
+    if sec2_ends:
+        sec2_used = max(sec2_ends)
+        new_end2 = max(cur_end2, (sec2_used + 0xFF) & ~0xFF)
+        assert new_end2 <= SEC2_MAX, f'Section 2 end overflow: 0x{new_end2:08x}'
+        struct.pack_into('<I', data, END2 - BASE, new_end2)
+        print(f'section end word 2: 0x{cur_end2:08x} -> 0x{new_end2:08x}')
 
     out = bytes(data)
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)

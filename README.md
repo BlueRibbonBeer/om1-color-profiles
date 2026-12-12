@@ -6,14 +6,14 @@
 > 本仓库 **不包含任何官方或修改后的相机固件二进制文件**（`.BIN` / `.bin` / NAND 解包镜像等已在 `.gitignore` 中排除）。  
 > 请自行准备合规的基线固件镜像后再使用本仓库工具生成刷机包或运行仿真验证。
 
-> **⚠️ 基线固件严格兼容性警告（必读）**  
-> 本套补丁中的所有 **Hook 地址、Picture Mode 扩展表、C3D/UI 偏移与代码洞地址** 均**严格绑定**在以下特定基线上：
-> - 目标基线：**OM-1 II 移植版（`E146 -> E143` / `E14P`）**
-> - 基线容器：`OM1-2-PORT-VERSION.BIN`（SHA-256 `61e20d1bff0fdead9a201fb7b8ee64af2c01c6adab01984c64ae5710181b0884`）
-> - 解扰后 Block 0 主块：`e14p-base-main.bin`（`33,554,368` 字节，SHA-256 前缀 `9c43cf0ff5ef7a97`）
+> **⚠️ 基线固件兼容性说明（必读）**  
+> 本套补丁中的所有 **Hook 地址、Picture Mode 扩展表与 C3D/UI 偏移** 均绑定在 **OM-1 II 移植版（`E146 -> E143` / `E14P`）血统** 上：
+> - **官方移植基线**：`OM1-2-PORT-VERSION.BIN`（Block 0 主块 `33,554,368` 字节，SHA-256 前缀 `9c43cf0ff5ef7a97`）
+> - **同源衍生改版固件**：任何**基于同一 `E146 -> E143` 移植版继续修改**、且未占用相同 Hook 点位的 OM-1 固件（例如第三方已经改过菜单/功能的 `E1439999.BIN`）均可直接传入处理！
+>   - 构建器会自动搜索 Section 1/2 中空闲的 `0xFF` ROM 区域，结合 [`prebuilt.json`](./stage3-tools/ccwheel-5p/prebuilt.json) 内的 ELF 重定位表**用纯 Python 动态重定位 `.text` 代码洞与 `DATA_CAVE`**（无需安装交叉编译器），并自动同步已重定位的 `PM_PAGE` 描述符与 Section 边界字，完整保留原衍生固件的其他全部修改（含 Block 0 之后的区块）。
 >
-> **原厂 OM-1 (`E143`)、原厂 OM-1 II (`E146`) 及其他版本号均无法直接套用！**  
-> [patch_firmware.py](./patch_firmware.py) 与各构建脚本会自动校验 Block 0 校验和与 SHA-256 前缀，不匹配将立即中止以防止错刷变砖；如需适配其他版本基线，必须重新定位全套地址与重汇编代码。
+> **原厂 OM-1 (`E143`)、原厂 OM-1 II (`E146`) 及存在 Hook 冲突的固件仍将被严格拦截！**  
+> [patch_firmware.py](./patch_firmware.py) 会自动校验 `OE\x14\x30` 机型头、Block 0 校验和、Section 边界及 `E14P` 核心代码锚点，不匹配将立即中止以防止错刷变砖。
 
 ---
 

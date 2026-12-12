@@ -11,8 +11,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OMS = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(OMS, 'stage0-tools'))
 sys.path.insert(0, os.path.join(OMS, 'stage1-tools'))
+import build_ccwheel_5p as B5P
 import omdbg
 import verify_a as V
 
@@ -76,14 +78,23 @@ def u8_signed(b):
     return [x - 256 if x > 127 else x for x in b]
 
 
+def load_live_layout(d):
+    syms, secs, base_cave, relocs = B5P.load_artifacts()
+    hb = d.read(0x60540c39, 6)
+    assert hb[0] == 0xdc, f'hookP @ 0x60540c39 not patched: {hb.hex()}'
+    live_cave_pack = (0x60540c39 + struct.unpack_from('<i', hb, 1)[0]) & 0xFFFFFFFF
+    live_cave = (base_cave + (live_cave_pack - syms['cave_pack'])) & 0xFFFFFFFF
+    if live_cave != base_cave:
+        print(f'[reloc] detected live .text cave at 0x{live_cave:08x} (delta +0x{live_cave - base_cave:x})', flush=True)
+    syms, secs = B5P.relocate_artifacts(syms, secs, base_cave, live_cave, relocs)
+    return syms, secs
+
+
 def main(argv):
     port, tok = int(argv[0]), argv[1]
     phase = argv[2] if len(argv) > 2 else '--phase1'
     d = omdbg.Dbg(port, tok, 'e146')
     c = d.c
-    L = labels()
-    bdir = os.path.join(HERE, 'build')
-    GUARD, ARMED, N11, ZONES = L['cm_guard'], L['cm_armed'], L['cm_node11'], L['cm_zones']
     fails = []
 
     def check(name, ok, detail=''):
@@ -106,6 +117,8 @@ def main(argv):
         print('not up')
         return 1
     d.detach()
+    L, secs = load_live_layout(d)
+    GUARD, ARMED, N11, ZONES = L['cm_guard'], L['cm_armed'], L['cm_node11'], L['cm_zones']
 
     def w(sid, val):
         return d.call(WRITER, d0=0, d1=2, a0=sid, a1=val, frame=(0xA0, 12))
@@ -152,10 +165,11 @@ def main(argv):
                           (0x6006356f, 'hookS'), (0x60063401, 'hookG'), (0x611a4a6f, 'hookWDec'),
                           (0x611a4ae6, 'hookWInc'), (0x6045f8ab, 'hookLVZones'), (0x611a91b2, 'hookReset'),
                           (0x603f6932, 'hookRefresh'), (0x603e7f33, 'hookPostWrite'), (0x611aed43, 'hookCtor5028')):
-            blob = open(os.path.join(bdir, sec + '.bin'), 'rb').read()
+            blob = secs[sec]
             got = d.read(addr, len(blob))
             check('%s at 0x%08x' % (sec, addr), got == blob)
-        check('section end word 1 = 0x60349990', struct.unpack('<I', d.read(0x60045f05, 4))[0] == 0x60349990)
+        end1 = struct.unpack('<I', d.read(0x60045f05, 4))[0]
+        check('section end word 1 in 0x60349990..0x6034d000', 0x60349990 <= end1 <= 0x6034d000, hex(end1))
         check('cc2_rect_m0_lcd (384x384 @ 368,112)', d.read(0x612cb874, 8) == struct.pack('<4H', 384, 384, 368, 112))
         check('cc2_fill_alpha_020 (0.2f)', d.read(0x61046690, 4) == struct.pack('<f', 0.2))
 

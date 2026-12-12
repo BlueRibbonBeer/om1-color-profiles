@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -13,11 +14,13 @@ DST = os.path.join(OMS, 'out-fs1', 'e14p-ccwheel-b-main.bin')
 B = os.path.join(HERE, 'build')
 
 BASE = 0x60021020
+BODY = 0x1ffffc0
 CAVE = 0x6030f05b
-CAVE_MAX = 0x6034d000 - CAVE
 END1 = 0x60045f05
 END1_OLD, END1_NEW = 0x6030d000, 0x60349990
 END2 = 0x60045f0d
+SEC1_MIN, SEC1_MAX = 0x6030d000, 0x6034d000
+SEC2_MIN, SEC2_MAX = 0x606f7000, 0x60710000
 SRC_SHA = '9c43cf0ff5ef7a97'
 
 SITES = {
@@ -48,6 +51,7 @@ def _check_sources_freshness(sources_sha):
 def load_artifacts(use_prebuilt=False):
     sym_file = os.path.join(B, 'symbols.txt')
     text_file = os.path.join(B, 'text.bin')
+    rel_file = os.path.join(B, 'relocs.json')
     if not use_prebuilt and os.path.isfile(sym_file) and os.path.isfile(text_file):
         syms = {}
         with open(sym_file, encoding='utf-8') as f:
@@ -58,7 +62,12 @@ def load_artifacts(use_prebuilt=False):
         secs = {'text': open(text_file, 'rb').read()}
         for _, (sec, _) in SITES.items():
             secs[sec] = open(os.path.join(B, sec + '.bin'), 'rb').read()
-        return syms, secs
+        base_cave, relocs = CAVE, []
+        if os.path.isfile(rel_file):
+            rmeta = json.load(open(rel_file, encoding='utf-8'))
+            base_cave = int(rmeta['base_cave'], 0)
+            relocs = rmeta['relocs']
+        return syms, secs, base_cave, relocs
 
     pre_file = os.path.join(HERE, 'prebuilt.json')
     if not os.path.isfile(pre_file):
@@ -68,7 +77,45 @@ def load_artifacts(use_prebuilt=False):
     _check_sources_freshness(doc.get('sources_sha256', {}))
     syms = {k: int(v, 0) if isinstance(v, str) else int(v) for k, v in doc['symbols'].items()}
     secs = {k: bytes.fromhex(v) for k, v in doc['sections'].items()}
-    return syms, secs
+    base_cave = int(doc.get('base_cave', hex(CAVE)), 0)
+    relocs = doc.get('relocs', [])
+    return syms, secs, base_cave, relocs
+
+
+def find_free_cave(data, size, preferred_addr, align=16, mod_phase=0):
+    if preferred_addr % align == mod_phase:
+        o = preferred_addr - BASE
+        if 0 <= o and o + size <= len(data) and data[o:o + size] == b'\xff' * size:
+            return preferred_addr
+    for rlo, rhi in ((SEC1_MIN, SEC1_MAX), (SEC2_MIN, SEC2_MAX)):
+        sub = data[rlo - BASE:rhi - BASE]
+        for m in re.finditer(rb'\xff+', sub):
+            run_lo = rlo + m.start()
+            run_hi = rlo + m.end()
+            cand = run_lo + ((mod_phase - (run_lo % align)) % align)
+            if cand + size <= run_hi:
+                return cand
+    raise SystemExit(f'No free {size}-byte 0xFF cave in ROM sections 1/2 (align={align}, phase={mod_phase})')
+
+
+def relocate_artifacts(syms, secs, base_cave, new_cave, relocs):
+    if new_cave == base_cave:
+        return syms, secs
+    if not relocs:
+        raise SystemExit('Cannot relocate .text cave: relocation table missing (re-run asm_ccwheel_b.sh).')
+    delta = new_cave - base_cave
+    if delta % 16 != 0:
+        raise SystemExit(f'Cave relocation delta 0x{delta:x} is not 16-byte aligned')
+    text_len = len(secs['text'])
+    rel_secs = {k: bytearray(v) for k, v in secs.items()}
+    for sec, off, sign in relocs:
+        val = struct.unpack_from('<I', rel_secs[sec], off)[0]
+        struct.pack_into('<I', rel_secs[sec], off, (val + sign * delta) & 0xFFFFFFFF)
+    new_syms = {
+        k: ((v + delta) & 0xFFFFFFFF) if (base_cave <= v < base_cave + text_len) else v
+        for k, v in syms.items()
+    }
+    return new_syms, {k: bytes(v) for k, v in rel_secs.items()}
 
 
 def patch_exact(data, addr, expected, new_bytes, label):
@@ -84,19 +131,31 @@ def patch_exact(data, addr, expected, new_bytes, label):
 def main(src_path=None, dst_path=None, use_prebuilt=False):
     src = src_path or SRC
     dst = dst_path or DST
-    syms, secs = load_artifacts(use_prebuilt=use_prebuilt)
-    slot2_id_tab = syms['slot2_id_tab']
-    print(f'slot2_id_tab = 0x{slot2_id_tab:08x}')
+    syms, secs, base_cave, relocs = load_artifacts(use_prebuilt=use_prebuilt)
 
     raw = open(src, 'rb').read()
+    if len(raw) != BODY:
+        raise SystemExit(f'unexpected base image length: len={len(raw)} != {BODY}')
     data = bytearray(raw)
     sha = hashlib.sha256(raw).hexdigest()
-    if not sha.startswith(SRC_SHA):
-        raise SystemExit(f'not the base main block: {sha}')
-    if struct.unpack_from('<I', data, END1 - BASE)[0] != END1_OLD:
-        raise SystemExit('section end word 1 is not the official value')
-    if struct.unpack_from('<I', data, END2 - BASE)[0] != 0x606f7000:
-        raise SystemExit('section end word 2 is not the official value')
+    cur_end1 = struct.unpack_from('<I', data, END1 - BASE)[0]
+    cur_end2 = struct.unpack_from('<I', data, END2 - BASE)[0]
+    if not (SEC1_MIN <= cur_end1 <= SEC1_MAX):
+        raise SystemExit(f'section end word 1 (0x{cur_end1:08x}) outside E14P bounds 0x{SEC1_MIN:08x}..0x{SEC1_MAX:08x}')
+    if not (SEC2_MIN <= cur_end2 <= SEC2_MAX):
+        raise SystemExit(f'section end word 2 (0x{cur_end2:08x}) outside E14P bounds 0x{SEC2_MIN:08x}..0x{SEC2_MAX:08x}')
+    if sha.startswith(SRC_SHA):
+        print(f'[ok] base image matches official E14P reference ({sha[:16]}...)')
+    else:
+        print(f'[ok] derived E14P base image ({sha[:16]}..., END1=0x{cur_end1:08x}, END2=0x{cur_end2:08x})')
+
+    text_cave_addr = find_free_cave(data, len(secs['text']), base_cave, align=16, mod_phase=base_cave % 16)
+    if text_cave_addr != base_cave:
+        print(f'[reloc] 0x{base_cave:08x} occupied; relocating .text cave -> 0x{text_cave_addr:08x}')
+        syms, secs = relocate_artifacts(syms, secs, base_cave, text_cave_addr, relocs)
+
+    slot2_id_tab = syms['slot2_id_tab']
+    print(f'slot2_id_tab = 0x{slot2_id_tab:08x}')
 
     # 1. Hook sites
     for addr, (sec, stock) in sorted(SITES.items()):
@@ -117,14 +176,10 @@ def main(src_path=None, dst_path=None, use_prebuilt=False):
 
     # 2. Cave code + slot2_id_tab + state flags
     code = secs['text']
-    # Keep first byte 0xFF as in cc2 if byte 0 is 0x00/0xFF (Wait: cave_vdpack starts right at 0x6030f05b! Check!)
-    c = CAVE - BASE
-    if len(code) > CAVE_MAX:
-        raise SystemExit(f'cave code {len(code)} bytes > {CAVE_MAX}')
-    if bytes(data[c:c + len(code)]) != b'\xff' * len(code):
-        raise SystemExit('the cave is not free in the base')
+    c = text_cave_addr - BASE
+    assert data[c:c + len(code)] == b'\xff' * len(code)
     data[c:c + len(code)] = code
-    print(f'cave 0x{CAVE:08x}: {len(code)} B (end 0x{CAVE + len(code):08x})')
+    print(f'cave 0x{text_cave_addr:08x}: {len(code)} B (end 0x{text_cave_addr + len(code):08x})')
 
     # 3. C3D slot 2 atlas & image ID tables + centering floats + VARIOUS_DRAW type 0 -> api 5
     patch_exact(data, 0x612cb204, b'\x00' * 8, struct.pack('<II', 0x612cb1e0, 1), 'slot2_atlas_ptr')
@@ -151,9 +206,21 @@ def main(src_path=None, dst_path=None, use_prebuilt=False):
     patch_exact(data, 0x61519120, sw_old, sw_new, 'swatch_tab_pmstrip')
     patch_exact(data, 0x61602898, sw_old, sw_new, 'swatch_tab_liveinfo')
 
-    # 4. Section 1 end word
-    struct.pack_into('<I', data, END1 - BASE, END1_NEW)
-    print(f'section end word 1: 0x{END1_OLD:08x} -> 0x{END1_NEW:08x}')
+    # 4. Section 1 & 2 end words
+    used_end = text_cave_addr + len(code)
+    if SEC1_MIN <= text_cave_addr < SEC1_MAX:
+        if cur_end1 == END1_OLD and used_end <= END1_NEW:
+            new_end1 = END1_NEW
+        else:
+            new_end1 = max(cur_end1, (used_end + 0xFF) & ~0xFF)
+        assert new_end1 <= SEC1_MAX, f'Section 1 end overflow: 0x{new_end1:08x}'
+        struct.pack_into('<I', data, END1 - BASE, new_end1)
+        print(f'section end word 1: 0x{cur_end1:08x} -> 0x{new_end1:08x}')
+    elif SEC2_MIN <= text_cave_addr < SEC2_MAX:
+        new_end2 = max(cur_end2, (used_end + 0xFF) & ~0xFF)
+        assert new_end2 <= SEC2_MAX, f'Section 2 end overflow: 0x{new_end2:08x}'
+        struct.pack_into('<I', data, END2 - BASE, new_end2)
+        print(f'section end word 2: 0x{cur_end2:08x} -> 0x{new_end2:08x}')
 
     out = bytes(data)
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)

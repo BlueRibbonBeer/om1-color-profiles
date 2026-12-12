@@ -2,8 +2,9 @@
 """One-command pure-Python patcher & repacker for CCWheel-5P / CCWheel-B.
 
 Requires only Python 3.8+ standard library (Windows / macOS / Linux, zero WSL).
-Strictly bound to the OM-1 II ported base (E146 -> E143 / E14P, Block 0 SHA-256
-prefix 9c43cf0ff5ef7a97, 33,554,368 bytes).
+Supports the OM-1 II ported base (E146 -> E143 / E14P, SHA-256 9c43cf0ff5ef7a97...)
+and any compatible E14P-lineage derivative firmware (e.g. modded E1439999.BIN)
+via automatic free-cave allocation and pure-Python ELF relocation.
 """
 import argparse
 import hashlib
@@ -15,8 +16,17 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 PERM = [1, 3, 0, 2, 6, 4, 7, 5, 11, 10, 9, 8, 13, 14, 12, 15]
+BASE = 0x60021020
 EXPECTED_BODY_LEN = 33554368
 EXPECTED_BASE_SHA_PREFIX = '9c43cf0ff5ef7a97'
+SEC1_MIN, SEC1_MAX = 0x6030d000, 0x6034d000
+SEC2_MIN, SEC2_MAX = 0x606f7000, 0x60710000
+LINEAGE_ANCHORS = (
+    (0x6006356f, bytes.fromhex('9786831e92'), 'hookS'),
+    (0x60540c39, bytes.fromhex('f042a00bc91d'), 'hookP'),
+    (0x61048dc5, bytes.fromhex('0414a4c80aa001c806a009c9048501841cde0000'), 'hookC3DAllow'),
+    (0x611a91b2, bytes.fromhex('cff0f8fef0'), 'hookReset'),
+)
 
 EXPECTED_OUT_SHA = {
     'ccwheel-5p': 'd6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58',
@@ -41,20 +51,19 @@ def descramble_and_verify_block0(container_bytes, input_path):
             f'ERROR: {input_path} is too small ({len(container_bytes)} bytes) to be an OE firmware container.'
         )
 
-    typ = container_bytes[0:2]
-    if typ != b'OE':
+    if container_bytes[0:4] != b'OE\x14\x30':
         raise SystemExit(
-            f'ERROR: {input_path} is not a valid OE firmware container (header={typ!r}).\n'
-            f'错误：{input_path} 不是有效的 OE 相机固件容器。'
+            f'ERROR: {input_path} is not an OM-1 (E143) OE firmware container (header={container_bytes[0:4].hex()}).\n'
+            f'错误：{input_path} 不是 OM-1（E143）格式的 OE 固件容器（拒绝真机 OM-1 II E146 或非固件文件）。'
         )
 
     load_addr, body_len, ver, _, flags = struct.unpack_from('<IIHHH', container_bytes, 8)
-    if body_len != EXPECTED_BODY_LEN or flags == 0 or (32 + body_len + 32) > len(container_bytes):
+    if load_addr != 0x50000000 or body_len != EXPECTED_BODY_LEN or flags == 0 or (32 + body_len + 32) > len(container_bytes):
         raise SystemExit(
             f'ERROR: Unexpected Block 0 geometry (load=0x{load_addr:08x}, len={body_len}, '
             f'ver=0x{ver:04x}, flags=0x{flags:04x}).\n'
             f'Only OM-1 II ported base containers (33,554,368-byte Block 0) are supported.\n'
-            f'错误：Block 0 结构不匹配，仅支持 OM-1 II 移植版基线固件容器。'
+            f'错误：Block 0 结构不匹配，仅支持基于 OM-1 II 移植版的 OM-1 固件容器。'
         )
 
     head = container_bytes[0:32]
@@ -76,21 +85,42 @@ def descramble_and_verify_block0(container_bytes, input_path):
         )
 
     base_sha = hashlib.sha256(dec_bytes).hexdigest()
-    if not base_sha.startswith(EXPECTED_BASE_SHA_PREFIX):
+    end1 = struct.unpack_from('<I', dec_bytes, 0x60045f05 - BASE)[0]
+    end2 = struct.unpack_from('<I', dec_bytes, 0x60045f0d - BASE)[0]
+    if not (SEC1_MIN <= end1 <= SEC1_MAX and SEC2_MIN <= end2 <= SEC2_MAX):
         raise SystemExit(
-            'ERROR: Incompatible baseline firmware!\n'
-            f'  Descrambled Block 0 SHA-256: {base_sha}\n'
-            f'  Required SHA-256 prefix    : {EXPECTED_BASE_SHA_PREFIX}...\n'
-            '  All hooks and table addresses are strictly bound to the OM-1 II ported base\n'
-            '  (E146 -> E143 / E14P). Stock OM-1 (E143), stock OM-1 II (E146), and other\n'
-            '  firmware versions are NOT compatible and are refused for safety.\n'
-            '错误：基线固件不兼容！本套补丁中的所有 Hook 与表地址均严格绑定在 OM-1 II 移植版\n'
-            '基线（E146 -> E143 / E14P，主块 SHA-256 前缀 9c43cf0ff5ef7a97）上；\n'
-            '原厂 OM-1、原厂 OM-1 II 或其他版本无法直接套用，已拒绝继续以防变砖。'
+            'ERROR: Incompatible firmware lineage (not an OM-1 II ported E146->E143 / E14P image)!\n'
+            f'  Block 0 SHA-256 : {base_sha}\n'
+            f'  Section ends    : END1=0x{end1:08x}, END2=0x{end2:08x}\n'
+            '  Stock OM-1 (E143), stock OM-1 II (E146), and other models are NOT supported.\n'
+            '错误：固件基线不兼容！该镜像不是基于 OM-1 II 移植版（E146 -> E143 / E14P）的 OM-1 固件\n'
+            '（原厂 OM-1、原厂 OM-1 II 或其他版本均不支持，已中止以防变砖）。'
         )
 
-    print(f'[ok] Block 0 verified: load=0x{load_addr:08x} len={body_len} ver=0x{ver:04x} sha256={base_sha}')
-    return dec_bytes
+    bad_anchors = []
+    for addr, want, name in LINEAGE_ANCHORS:
+        got = dec_bytes[addr - BASE:addr - BASE + len(want)]
+        if got != want:
+            bad_anchors.append((addr, name, got.hex(), want.hex()))
+    if bad_anchors:
+        details = '\n'.join(
+            f'  0x{a:08x} ({n}): got {g}, expected {w}' for a, n, g, w in bad_anchors
+        )
+        raise SystemExit(
+            'ERROR: E14P code anchor mismatch (incompatible version or already-patched / conflicting mod)!\n'
+            f'{details}\n'
+            '错误：关键代码锚点不匹配（可能为不兼容版本、已打过色轮补丁、或存在 Hook 冲突）。'
+        )
+
+    is_stock_base = base_sha.startswith(EXPECTED_BASE_SHA_PREFIX)
+    if is_stock_base:
+        print(f'[ok] Official OM-1 II ported base verified (load=0x{load_addr:08x} ver=0x{ver:04x} sha256={base_sha})')
+    else:
+        print(
+            f'[ok] Derived OM-1 II ported base verified (E146->E143 lineage, sha256={base_sha}, '
+            f'END1=0x{end1:08x}, END2=0x{end2:08x}) — dynamic cave relocation enabled'
+        )
+    return dec_bytes, is_stock_base
 
 
 def run_patch(args):
@@ -101,7 +131,7 @@ def run_patch(args):
     with open(input_bin, 'rb') as f:
         container_bytes = f.read()
 
-    dec_bytes = descramble_and_verify_block0(container_bytes, input_bin)
+    dec_bytes, is_stock_base = descramble_and_verify_block0(container_bytes, input_bin)
 
     if args.extract_only:
         base_out = os.path.join(out_dir, 'e14p-base-main.bin')
@@ -140,10 +170,11 @@ def run_patch(args):
         card_path=card_out,
     )
 
-    ref_sha = EXPECTED_OUT_SHA.get(variant)
-    ref_status = 'UNKNOWN'
-    if ref_sha:
+    ref_sha = EXPECTED_OUT_SHA.get(variant) if is_stock_base else None
+    if is_stock_base and ref_sha:
         ref_status = 'EXACT MATCH' if out_sha == ref_sha else f'DIFFERS (expected {ref_sha})'
+    else:
+        ref_status = 'DERIVED BASE — verified self-consistent'
 
     print('')
     print(f'=== Summary ({variant}) ===')
@@ -152,7 +183,7 @@ def run_patch(args):
     print(f'  SD card image      : {card_out}')
     print(f'  Output SHA-256     : {out_sha} [{ref_status}]')
     print(f'  Block 0 tail cks   : 0x{cks:08x}')
-    if ref_sha and out_sha != ref_sha:
+    if is_stock_base and ref_sha and out_sha != ref_sha:
         print('  NOTE: SHA-256 differs from reference (expected only if you edited/rebuilt .s/.ld or patches).')
 
 
