@@ -1,0 +1,20 @@
+{
+  "name": "om-emu",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "OM-Emu: an emulator of Olympus/OM camera firmware in JavaScript; see README.md",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node bin/test.mjs",
+    "test:all": "node bin/test-all.mjs",
+    "test:pure": "node bin/test-pure.mjs --facts",
+    "test:fast": "node bin/test-pure.mjs",
+    "test:facts": "node test/test_facts.mjs",
+    "golden": "node bin/golden.mjs check",
+    "play": "sh play.sh",
+    "fetch-fw": "node bin/fetch-fw.mjs",
+    "run": "node bin/run.mjs",
+    "bench": "node bin/bench.mjs"
+  }
+}

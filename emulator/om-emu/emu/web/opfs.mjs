@@ -1,0 +1,155 @@
+// The firmware cache of the browser player in the Origin Private File System: the two descrambled blocks the lab reads
+// (the main code block and the prefix of the resource block, src/fw/resprefix.mjs), the NAND extract the play
+// bring-up's resource tables are loaded from (src/fw/labfw.mjs labNand, on a body whose MODELS entry gives res_nand)
+// and a manifest with their lengths and sha256, so a later visit boots without the .BIN. OPFS is the user's own browser
+// storage for this origin: nothing is uploaded, and clear() removes it. Writes use a sync access handle (dedicated
+// Workers only); a cached block whose sha256 differs from the manifest's is refused (and the cache cleared), so a
+// damaged cache never boots a lab, and so is a manifest whose digests are not the model's (src/fw/labfw.mjs: a cache
+// written before that check existed).
+// One directory per model (src/fw/model.mjs MODEL), so each body's firmware stays cached beside the others. The
+// camera's kept settings (S-NVRAM, on by default) live beside it in a directory of their own (loadNvram, storeNvram).
+// A browser without OPFS (no navigator.storage.getDirectory: WebKitGTK as it ships, node's worker threads) keeps
+// nothing: unsupported() names why, info() and loadNvram() find nothing, clear() and clearNvram() have nothing to
+// remove, and store() and storeNvram() throw that reason, as they throw any failure of a browser whose OPFS is there but
+// refuses (WebKitGTK 2.54 with its Storage API switched on: getDirectory rejects with UnknownError in an automation
+// session, createSyncAccessHandle with NotSupportedError outside one; docs/model-survey.md finding 78). The Worker then
+// runs from the .BIN alone.
+import { checkFirmware, checkNand } from '../src/fw/labfw.mjs';
+import { MODEL } from '../src/fw/model.mjs';
+
+export const DIR = `firmware-${MODEL}`;
+export const FILES = { rom: 'rom.bin', res: 'res.bin', nand: 'nand.bin', manifest: 'manifest.json' };
+// 2: the NAND extract added (a cache of version 1 has none: it is not used, and the .BIN is asked for again)
+export const VERSION = 2;
+// The directories of the cache before it was named by model alone (E143's was om1-firmware, another model's
+// om1-firmware-<code>): one whose manifest has this model's digests is moved to DIR the first time DIR is missing, so
+// the rename neither asks for the .BIN again nor strands its blocks in OPFS; one with another body's is left to it.
+const LEGACY = [`om1-firmware-${MODEL}`, 'om1-firmware'];
+
+// Why this browser has no OPFS to keep the cache in, or null when it has one (whether it works shows at its first use).
+export function unsupported() {
+  if (typeof navigator === 'undefined' || typeof navigator.storage?.getDirectory !== 'function') return 'this browser has no Origin Private File System (navigator.storage.getDirectory)';
+  if (typeof FileSystemFileHandle === 'undefined' || typeof FileSystemFileHandle.prototype.createSyncAccessHandle !== 'function') return 'this browser\'s Origin Private File System has no sync access handles (createSyncAccessHandle)';
+  return null;
+}
+async function root() {
+  const why = unsupported();
+  if (why) throw new Error(why);
+  return navigator.storage.getDirectory();
+}
+
+async function dir(create) {
+  const top = await root();
+  try { return await top.getDirectoryHandle(DIR); } catch (e) { if (e?.name !== 'NotFoundError') throw e; }
+  for (const name of LEGACY) {
+    let old, m;
+    try {
+      old = await top.getDirectoryHandle(name);
+      m = JSON.parse(new TextDecoder().decode(await get(old, FILES.manifest)));
+      checkFirmware(m.rom?.sha256, m.res?.sha256);
+    } catch { continue; }                            // none there, or not this model's
+    const d = await top.getDirectoryHandle(DIR, { create: true });
+    for (const f of [FILES.rom, FILES.res, ...(m.nand ? [FILES.nand] : []), FILES.manifest]) await put(d, f, await get(old, f));       // the manifest last
+    await top.removeEntry(name, { recursive: true });
+    return d;
+  }
+  return top.getDirectoryHandle(DIR, { create });
+}
+async function put(d, name, bytes) {
+  const fh = await d.getFileHandle(name, { create: true });
+  const h = await fh.createSyncAccessHandle();
+  try {
+    h.truncate(0);
+    const n = h.write(bytes, { at: 0 });
+    h.flush();
+    if (n !== bytes.length) throw new Error(`OPFS ${name}: wrote ${n} of ${bytes.length} bytes`);
+  } finally { h.close(); }
+}
+async function get(d, name) {
+  const fh = await d.getFileHandle(name);
+  return new Uint8Array(await (await fh.getFile()).arrayBuffer());
+}
+const hex = (createHash, b) => createHash('sha256').update(b).digest('hex');
+
+// Store the blocks: meta = {bin: {name, size, lastModified}, res_full: the resource block's full length}; sha: the
+// blocks' sha256 when the caller has them ({rom, res, nand}), else computed here; nand: the NAND extract's bytes, or
+// null on a body without one.
+export async function store(rom, res, meta, createHash, sha = {}, nand = null) {
+  const d = await dir(true);
+  const manifest = { version: VERSION, ...meta, rom: { len: rom.length, sha256: sha.rom ?? hex(createHash, rom) }, res: { len: res.length, sha256: sha.res ?? hex(createHash, res) },
+    nand: nand ? { len: nand.length, sha256: sha.nand ?? hex(createHash, nand) } : null };
+  await put(d, FILES.rom, rom);
+  await put(d, FILES.res, res);
+  if (nand) await put(d, FILES.nand, nand);
+  await put(d, FILES.manifest, new TextEncoder().encode(JSON.stringify(manifest)));
+  return manifest;
+}
+// The manifest, or null when nothing is cached.
+export async function info() {
+  try {
+    const d = await dir(false);
+    const m = JSON.parse(new TextDecoder().decode(await get(d, FILES.manifest)));
+    return m.version === VERSION ? m : null;
+  } catch { return null; }
+}
+// {rom, res, nand, manifest} from the cache, verified, or null when nothing (or an old version) is cached. nand: the
+// NAND extract's bytes (null on a body without one), its digest the model's (src/fw/labfw.mjs checkNand).
+export async function load(createHash) {
+  const m = await info();
+  if (!m) return null;
+  try { checkFirmware(m.rom?.sha256, m.res?.sha256); checkNand(m.nand?.sha256 ?? null); } catch (e) { await clear(); throw new Error(`OPFS cache: ${e.message} (cleared)`); }
+  const d = await dir(false);
+  const rom = await get(d, FILES.rom), res = await get(d, FILES.res), nand = m.nand ? await get(d, FILES.nand) : null;
+  for (const [k, b] of [['rom', rom], ['res', res], ...(nand ? [['nand', nand]] : [])]) {
+    if (b.length !== m[k].len || hex(createHash, b) !== m[k].sha256) {
+      await clear();
+      throw new Error(`OPFS cache: ${k} block does not match its manifest (cleared; load the .BIN again)`);
+    }
+  }
+  return { rom, res, nand, manifest: m };
+}
+export async function clear() {
+  if (unsupported()) return;                         // nothing kept
+  const r = await root();
+  try { await r.removeEntry(DIR, { recursive: true }); } catch { /* nothing cached */ }
+}
+
+// S-NVRAM's document for the browser player (web/nvram.mjs: the camera's settings stores, the SCPU's backed-up words
+// and the sub-CPU's memory, as host/nvram.mjs's file holds them): one JSON file in a directory of its own per model,
+// apart from the firmware, so forgetting the firmware keeps it and forgetting it keeps the firmware. Patched firmware
+// (the page's Patch option) keeps its own: nvramDir.
+export const NVRAM_DIR = `nvram-${MODEL}`, NVRAM_FILE = 'nvram.json';
+// The directory of a build's document: build, patched firmware's main code block sha256 (null for stock), keys it as
+// host/nvram.mjs nvramDefault keys bin/play.mjs's file: nvram-<model>-<its first 8 hex digits>, so that a patched
+// build and the stock one never load each other's state
+export const nvramDir = (build = null) => (build ? `${NVRAM_DIR}-${build.slice(0, 8)}` : NVRAM_DIR);
+const OWN_DIR = new RegExp(`^${NVRAM_DIR}(-[0-9a-f]{8})?$`);
+// The document in dir, or null when none is kept; a file that is not JSON is an error that says how to drop it.
+export async function loadNvram(dir = NVRAM_DIR) {
+  if (unsupported()) return null;                    // nothing kept (storeNvram says why)
+  const r = await root();
+  let bytes;
+  try { bytes = await get(await r.getDirectoryHandle(dir), NVRAM_FILE); } catch (e) {
+    if (e?.name === 'NotFoundError') return null;
+    throw e;
+  }
+  try { return JSON.parse(new TextDecoder().decode(bytes)); } catch (e) {
+    throw new Error(`OPFS ${dir}/${NVRAM_FILE}: ${e.message} (forget the kept settings to start blank)`);
+  }
+}
+export async function storeNvram(text, dir = NVRAM_DIR) {
+  const r = await root();
+  await put(await r.getDirectoryHandle(dir, { create: true }), NVRAM_FILE, new TextEncoder().encode(text));
+}
+// Forget this model's kept documents: the stock build's and every patched build's (the page does not know the build
+// before a boot); returns the directories removed
+export async function clearNvram() {
+  if (unsupported()) return [];                      // none kept
+  const r = await root(), gone = [];
+  const names = [];
+  for await (const name of r.keys()) if (OWN_DIR.test(name)) names.push(name);
+  for (const name of names.sort()) {
+    try { await r.removeEntry(name, { recursive: true }); gone.push(name); } catch { /* gone meanwhile */ }
+  }
+  return gone;
+}

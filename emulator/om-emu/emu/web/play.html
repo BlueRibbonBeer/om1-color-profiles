@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OM-Emu</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body>
+<div class="wrap">
+<h1>OM-Emu <select id="model" aria-label="camera model" title="The camera model: another one restarts the play server on it" disabled></select>
+  <small id="sub"></small><small class="refused" id="modelnote"></small></h1>
+
+<div class="cam" id="cam">
+  <div class="top">
+    <div class="col"><div class="lbl">Mode</div>
+      <div class="mode" id="mode" title="Mode dial: click a position to turn the dial to it">
+        <div class="now" id="modeval">–</div>
+      </div>
+      <div class="modestep"><button class="b wired" data-mode="-1" title="Mode dial: the previous position (PageDown)" aria-label="mode dial previous">◀<kbd>PgDn</kbd></button><button class="b wired" data-mode="+1" title="Mode dial: the next position (PageUp)" aria-label="mode dial next">▶<kbd>PgUp</kbd></button></div></div>
+    <div class="col"><div class="lbl">Power</div><button class="b" data-ctl="power" id="powerbtn">ON</button></div>
+    <div class="col"><div class="lbl">Top</div><div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="b" data-ctl="afmeter">AF/⊡</button><button class="b" data-ctl="drive">Drive</button><button class="b" data-ctl="bkt">BKT</button></div></div>
+    <div style="flex:1"></div>
+    <div class="col"><div class="lbl">REC</div><button class="b" data-ctl="rec" style="color:#ff5d5d">●</button></div>
+    <div class="col"><div class="lbl">ISO / ±</div><div style="display:flex;gap:6px"><button class="b" data-ctl="iso">ISO</button><button class="b" data-ctl="exp">±</button></div></div>
+    <div class="col"><div class="lbl">Main dial</div><div class="dial" data-dial="main" title="Main dial (EVT_ST_CHANGE_MAIN_DIAL): [ and ] or the mouse wheel; which physical dial it is, is not known"><button data-d="-1">−</button><button data-d="1">+</button></div></div>
+    <div class="col"><div class="lbl">Shutter</div><div style="display:flex;gap:6px;align-items:center">
+      <button class="b" data-ctl="s1" title="half press (F)">½</button><button class="b shutter" data-ctl="s2" title="full press (Space)"></button></div></div>
+  </div>
+  <div class="mid">
+    <div class="col">
+      <button class="b" data-ctl="menu">MENU</button>
+      <button class="b" data-ctl="play">▶</button>
+      <button class="b" data-ctl="delete">Del</button>
+      <div class="lbl" style="margin-top:12px">Monitor</div>
+      <div class="switch"><button class="b" data-ctl="monitor">Hinge</button></div>
+      <span class="mono" id="monstate"></span>
+      <button class="b" data-ctl="rotate">Rotate</button>
+    </div>
+    <div>
+      <div class="evf">
+        <button class="b" data-ctl="lv">LV</button>
+        <div class="eyecup" id="eyecup">EVF</div>
+        <button class="b" data-ctl="eye" title="eye sensor (N)">Eye</button>
+      </div>
+      <div class="screen" id="screen">
+        <img id="poster" src="__POSTER__" alt="">
+        <canvas id="cv" width="900" height="600"></canvas>
+        <div class="ovl" id="ovl">starting…</div>
+      </div>
+    </div>
+    <div class="col">
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="b" data-ctl="afon">AF-ON</button>
+        <button class="b" data-ctl="lever" title="Fn lever (\)">Lever</button>
+      </div>
+      <div class="lbl">Sub dial</div>
+      <div class="dial" data-dial="sub" title="Sub dial (EVT_ST_CHANGE_SUB_DIAL): , and . or Shift + mouse wheel; which physical dial it is, is not known"><button data-d="-1">−</button><button data-d="1">+</button></div>
+      <button class="b" data-ctl="lvkey">|●|</button>
+      <div class="lbl">Multi-selector</div>
+      <div class="joy">
+        <button class="b" data-ctl="js_ul">◤</button><button class="b" data-ctl="js_up">▲</button><button class="b" data-ctl="js_ur">◥</button>
+        <button class="b" data-ctl="js_left">◀</button><button class="b" data-ctl="js_press">●</button><button class="b" data-ctl="js_right">▶</button>
+        <button class="b" data-ctl="js_dl">◣</button><button class="b" data-ctl="js_down">▼</button><button class="b" data-ctl="js_dr">◢</button>
+      </div>
+      <button class="b" data-ctl="info">INFO</button>
+      <div class="pad">
+        <span></span><button class="b" data-ctl="up">▲</button><span></span>
+        <button class="b" data-ctl="left">◀</button><button class="b ok" data-ctl="ok">OK</button><button class="b" data-ctl="right">▶</button>
+        <span></span><button class="b" data-ctl="down">▼</button><span></span>
+      </div>
+      <button class="b" data-ctl="lock">Lock</button>
+    </div>
+  </div>
+  <div class="front"><div class="lbl">Front</div><button class="b" data-ctl="front1">Fn ▲</button><button class="b" data-ctl="front2">Fn ▼</button>
+    <div class="note" style="margin-left:auto">Mouse on the monitor = touch (TFT only).</div></div>
+</div>
+
+<div class="status" id="status">
+  <span class="phase" id="phase">starting</span><span class="spin" id="spin"></span>
+  <span><b>model</b> <span id="s-model">–</span></span>
+  <span><b>GUI</b> <span id="s-gui">–</span></span>
+  <span><b>screen</b> <span id="s-screen">–</span></span>
+  <span><b>panel</b> <span id="s-panel">–</span></span>
+  <span><b>device</b> <span id="s-dev">–</span></span>
+  <span><b>layout</b> <span id="s-layout">–</span></span>
+  <span><b>lab</b> <span id="s-lab">–</span></span>
+  <span><b>pace</b> <span id="s-pace">–</span></span>
+  <span><b>latency</b> <span id="s-lat">–</span></span>
+  <span class="last"><b>last</b> <span id="s-last">–</span></span>
+</div>
+<div id="s-a15" class="a15line"></div>
+<div id="s-source" class="note"></div>
+<div id="s-patch" class="patchline"></div>
+<div id="errbox"></div>
+<div class="toolbar">
+  <button class="tb" id="restart">Restart</button>
+  <button class="tb" id="pause">Pause time</button>
+  <button class="tb" id="quit">Quit</button>
+  <button class="tb" id="sound" title="The lab's sound (S-SHUTTERSND: the mechanical shutter's, synthesized), played once a key or a click on this page has started it">Sound on</button>
+  <div class="legend"><span><i style="border-color:var(--wired)"></i>wired</span><span><i style="border-color:var(--decoded)"></i>decoded only</span>
+    <span><i style="border-color:var(--none);border-style:dashed"></i>not wired</span></div>
+</div>
+<details class="scene" id="scene">
+  <summary>Scene and image sensor (S-SCENE stand-in)</summary>
+  <p class="note">The camera's sensor, image pipeline, AF and release are not modelled. This stand-in renders a synthetic scene
+  (layers at three distances, a thin lens on a Four Thirds sensor, the exposure triangle) into the live-view bank, and the
+  firmware's own through-image API shows it on the IMG1 plane (it needs A15). S1 focuses on the layer under the AF point
+  S2 records a capture with the exposure in use and REC starts and ends a clip: all three are the stand-in's, not the firmware's.
+  The firmware's camera application answers S1 and S2 itself (the date prompt, the shooting information, the focus
+  confirmation, the capture display for the shutter time in use, the rec view), with the modules' notifications of a release
+  stood in (S-RELSEQ). REC records with the mode dial at Movie (position 7) after the LLPSW firmware key (Firmware keys, 1.1.4 0x121c) is
+  released; with LLPSW pressed, as the lab's idle image has it, the application refuses the key's function.</p>
+  <div class="grid">
+    <label><span>Live view</span><select id="sc-lv"><option value="0">off</option><option value="1">on</option></select><output></output></label>
+    <label><span>Scene</span><select id="sc-preset"><option value="static">static (park)</option><option value="moving">moving (rider, ball)</option><option value="chart">test chart</option><option value="race">race (two motorcycles)</option></select><output></output></label>
+    <label><span>Brightness</span><input id="sc-ev" type="range" min="-2" max="18" step="0.5" value="12"><output></output></label>
+    <h4>Lens</h4>
+    <label><span>Focal length</span><input id="sc-focal" type="range" min="8" max="150" step="1" value="25"><output></output></label>
+    <label><span>Aperture</span><select id="sc-ap"></select><output></output></label>
+    <label><span>Focus</span><input id="sc-focus" type="range" min="0" max="100" step="1" value="42"><output></output></label>
+    <label><span>AF point x</span><input id="sc-afx" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
+    <label><span>AF point y</span><input id="sc-afy" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
+    <h4>Exposure</h4>
+    <label><span>Mode</span><select id="sc-mode"><option value="auto">auto (shutter)</option><option value="manual">manual</option></select><output></output></label>
+    <label><span>Shutter</span><select id="sc-sh"></select><output></output></label>
+    <label><span>ISO</span><select id="sc-iso"></select><output></output></label>
+    <label><span>Compensation</span><input id="sc-comp" type="range" min="-3" max="3" step="0.3" value="0"><output></output></label>
+    <h4>Layers (back to front)</h4>
+    <div id="sc-layers" style="display:contents"></div>
+  </div>
+  <div class="read" id="sc-read"></div>
+  <p class="note">Subject detection: the scene's subjects are its patterns' (the moving scene's rider and the race
+  scene's two motorcycles stand for motorsport subjects, the motorcycles' helmets for their parts); the scene takes no
+  subjects of its own at run time. The camera's own setting chooses the kind (id 1682, 1
+  motorsports to 5 animals: its menu, or the debug API's token SET:1682=1), and while it names the kind of a subject the
+  live view shows, DISP_FRAME draws the frames natively from MDET's own frame table: on the OM-1, CPU 3's MDET runs
+  natively on the scene's subjects as the engine's records and reports a subject from its seventh frame (elsewhere
+  S-SUBJECT writes the table where MDET would).</p>
+  <div class="read" id="sc-subject"></div>
+</details>
+<details class="scene ports" id="cardpanel">
+  <summary>Card, HDMI, tilt and the session's options</summary>
+  <p class="note" id="sess-line">reading the session…</p>
+  <div class="row"><span class="lbl">HDMI</span>
+    <button class="tb" id="hdmi-plug" disabled>Plug in</button><button class="tb" id="hdmi-unplug" disabled>Unplug</button>
+    <span class="note" id="hdmi-state"></span></div>
+  <div class="row"><span class="lbl">Card</span>
+    <button class="tb" id="card-remove" disabled>Take out</button><button class="tb" id="card-insert" disabled>Put in</button>
+    <button class="tb" id="card-read">Read the card</button>
+    <span class="note" id="card-state"></span></div>
+  <div class="row"><span class="lbl">Tilt</span>
+    <label class="note">roll <input type="range" id="tilt-roll" min="-45" max="45" step="1" value="0"> <output id="tilt-roll-v">0°</output></label>
+    <label class="note">pitch <input type="range" id="tilt-pitch" min="-45" max="45" step="1" value="0"> <output id="tilt-pitch-v">0°</output></label>
+    <span class="note">the tilt input: the accelerometer's sample (S-ACCSAMPLE; E143, E146, E147), which the level gauge follows; which way each sign turns the camera is not known (A-ACC-3). All the way round with PER_ROTATE (the default, H-ROTINIT), which turns the gauge for portrait; within 45 degrees with rotate off</span></div>
+  <p class="note">Take out and Put in are the card inputs (S-MEDIA: the card switch changes as a body's does, UI_IN decodes it
+  and the firmware unmounts and mounts the card; E143). The list is the card's sectors read between the lab's steps with
+  the independent FAT and exFAT readers (refs/fat.mjs, refs/exfat.mjs: refs/volume.mjs picks one by the card's boot
+  sector), not through the firmware: a file being written can show as it was before, and the card out of the slot is
+  the settled view. Pictures are decoded with the independent JPEG decoder (refs/jpeg.mjs).
+  <span id="card-source"></span></p>
+  <div id="card-files" class="cardfiles"></div>
+  <div class="cardview" id="card-view" hidden><div class="note" id="card-caption"></div><canvas id="card-canvas" width="1" height="1"></canvas></div>
+</details>
+<div class="tabs" id="tabs">
+  <button data-tab="keys" class="sel">Keys</button><button data-tab="screens">Screens</button>
+  <button data-tab="fw">Firmware keys</button><button data-tab="touch">Touch log</button><button data-tab="events">Event log</button>
+  <button data-tab="standins">Stand-ins</button>
+</div>
+<div class="tab sel" id="tab-keys"></div>
+<div class="tab" id="tab-screens"></div>
+<div class="tab" id="tab-fw"></div>
+<div class="tab" id="tab-touch"><div class="log" id="touchlog"></div></div>
+<div class="tab" id="tab-events"><div class="log" id="eventlog"></div></div>
+<div class="tab" id="tab-standins"></div>
+</div>
+
+<script type="module">
+import { $, esc, sleep, pcm16, createPlayerUI } from './ui.mjs';
+const TOKEN = new URLSearchParams(location.search).get('t') || '';
+const H = { 'X-Token': TOKEN, 'Content-Type': 'application/json' };
+let MODEL = null, switching = false;
+
+// What the frame and a taken picture are, in words: src/lab/sources.mjs SOURCES, verbatim (test/test_sources.mjs checks
+// it), picked as its frameSource and pictureSource pick, by the device shown and the stand-ins in use
+const SOURCES = {"frame":{"tft":{"off":"the lab's TFT frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has not been on in this session: it holds no live-view image","on":"the lab's TFT frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has been on in this session: what the image plane holds (the live view, and the frame held for the rec view and playback) is S-SCENE's, its drawn scene or black (its live view off or stopped, a picture taken without it), not a sensor image and not the camera's development"},"evf":{"off":"the lab's EVF frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has not been on in this session: it holds no live-view image","on":"the lab's EVF frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has been on in this session: what the image plane holds (the live view, and the frame held for the rec view and playback) is S-SCENE's, its drawn scene or black (its live view off or stopped, a picture taken without it), not a sensor image and not the camera's development"}},"picture":{"header":"A picture taken in this session is the firmware's own file header (its Exif filled from S-EXIFPRM's inputs) followed by the lab's JPEG (S-JPEGENC): S-SCENE's frame at the capture with each 8 x 8 block its mean (black without the live view), not the camera's development. A file put on the card from elsewhere is what it was.","file":"A picture taken in this session is S-RECFILE's file, a JPEG the lab encodes, with no EXIF: S-SCENE's frame at the capture with each 8 x 8 block its mean (black without the live view), not the camera's development. A file put on the card from elsewhere is what it was."}};
+function showSources(s) {
+  const used = new Set(s.stand_ins || []), dev = s.device === 'evf' ? 'evf' : 'tft';
+  $('s-source').textContent = s.device ? 'What this picture is: ' + SOURCES.frame[dev][used.has('S-SCENE') ? 'on' : 'off'] : '';
+  $('card-source').textContent = used.has('S-JPEGENC') ? SOURCES.picture.header : used.has('S-RECFILE') ? SOURCES.picture.file : '';
+}
+
+const ui = createPlayerUI({
+  api: (path, body) => fetch(path, body === undefined ? { headers: H } : { method: 'POST', headers: H, body: JSON.stringify(body) }),
+  async drawFrame(r, { cv, g }) {
+    const bm = await createImageBitmap(await r.blob());
+    if (cv.width !== bm.width || cv.height !== bm.height) { cv.width = bm.width; cv.height = bm.height; }
+    g.drawImage(bm, 0, 0);
+  },
+  audioEvents: (_r, d) => (d.events || []).map((e) => [e, pcm16(e.pcm)]),
+  goneText: 'stopped (the play server is gone)',
+  isSwitching: () => switching,
+  onStatus(s) {
+  showSources(s);
+  },
+  getModel: () => MODEL,
+  hdmiHow: 'start the play server with --hdmi on (E143, E146, E147)',
+  sessionHow: 'These are fixed when the play server starts: --hdmi on, --rotate off, --nvram off|FILE, and OM_EMU_LENS=stand-in, OM_EMU_NVRAM=off|FILE and OM_EMU_CARD=FILE in its environment (emu/README.md "Run"; the settings are kept in ~/.om-emu/nvram-<model>.json by default).',
+  cardApi: (p) => fetch(p, { headers: H }),
+  async drawCardImage(r, canvas) {
+    const bm = await createImageBitmap(await r.blob());
+    canvas.width = bm.width; canvas.height = bm.height;
+    canvas.getContext('2d').drawImage(bm, 0, 0);
+  },
+  postPagetest: (R) => fetch('/api/pagetest', { method: 'POST', headers: H, body: JSON.stringify(R) }),
+});
+
+// ---- the model (GET /api/model): the picker, the title, the status line. A pick is POST /api/model: the server stops
+// the session and restarts on that model at the same URL (or answers why not), and the page reloads once it is back.
+function showModel(d) {
+  MODEL = d;
+  document.title = `OM-Emu · ${d.name} (${d.model})`;
+  $('sub').textContent = `firmware ${d.bin}`;
+  $('s-model').textContent = d.model;
+  const sel = $('model');
+  sel.innerHTML = d.models.map((m) => `<option value="${esc(m.model)}">${esc(m.label)}</option>`).join('');
+  sel.value = d.model; sel.disabled = false;
+}
+$('model').onchange = async (e) => {
+  const code = e.target.value, label = e.target.selectedOptions[0].textContent;
+  e.target.value = MODEL.model;                 // until the server has taken the switch
+  $('modelnote').textContent = '';
+  let r, d;
+  try { r = await fetch('/api/model', { method: 'POST', headers: H, body: JSON.stringify({ model: code }) }); d = await r.json(); }
+  catch (err) { d = { reason: err.message }; }
+  if (!d.switching) {
+    if (r?.status !== 200) { $('modelnote').textContent = `no switch to ${code}: ${d.reason || d.error}`; ui.note(`no switch to ${code}: ${d.reason || d.error}`); }
+    return;
+  }
+  switching = true; ui.stop();
+  $('model').disabled = true;
+  $('ovl').textContent = `switching to ${label}: the play server restarts on it (see its terminal)`; $('screen').classList.add('show-ovl');
+  for (const t0 = performance.now(); performance.now() - t0 < 60000;) {
+    await sleep(500);
+    try { if ((await (await ui.api('/api/model')).json()).model === code) { location.reload(); return; } } catch (_) { /* restarting */ }
+  }
+  $('ovl').textContent = `the play server did not come back on ${label} within 60 s (see its terminal)`;
+};
+
+(async function init() {
+  try {
+    showModel(await (await ui.api('/api/model')).json());
+    await ui.start();
+  } catch (e) { $('ovl').textContent = 'cannot reach the play server (wrong token?)'; $('screen').classList.add('show-ovl'); }
+})();
+</script>
+</body>
+</html>

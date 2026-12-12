@@ -1,0 +1,68 @@
+{
+  "image_base": "0x60021020",
+  "input_main_sha256": "d21d4b5ca8f2382796ad2e8835e292e1e240057af115c3eb48aefbd60670bc84",
+  "descriptor_records": {
+    "111": "0x605fe668",
+    "504": "0x605fe870",
+    "505": "0x605fe884"
+  },
+  "old_records": "0x605ecaa8",
+  "old_values": "0x605e7010",
+  "old_count": 40,
+  "record_stride": 64,
+  "sentinel_value": 63,
+  "free_regions": [
+    ["0x605ef0e8", "0x605f04e8"],
+    ["0x605ecaa8", "0x605ed4a8"]
+  ],
+  "group_111_record": "0x605a50b6",
+  "group_111_expected_children": [111, 1710, 361, 3200],
+  "group_111_new_children": [111, 1710, 361, 902, 967, 3200],
+  "rules": {
+    "table": "0x605c8c6c",
+    "count": 343,
+    "focus_stacking_rule_id": 15227
+  },
+  "carousel": {
+    "table": "0x61506c28",
+    "count": 40,
+    "descriptor": null,
+    "insert_after": null,
+    "profile_rows": {
+      "54": null,
+      "55": null,
+      "56": null,
+      "57": null,
+      "58": null,
+      "59": null
+    }
+  },
+  "labels": {
+    "table": "0x615765f4",
+    "count": 67,
+    "count_site": null,
+    "pointer_site": null,
+    "profile_ids": {
+      "54": null,
+      "55": null,
+      "56": null,
+      "57": null,
+      "58": null,
+      "59": null
+    }
+  },
+  "availability": {
+    "table": "0x605cebfc",
+    "count": 53,
+    "pointer_site": "0x603f3d16",
+    "count_site": "0x603f3d28",
+    "profile_ids": {
+      "54": null,
+      "55": null,
+      "56": null,
+      "57": null,
+      "58": null,
+      "59": null
+    }
+  }
+}

@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+// The firmware-free tier of bin/test.mjs: the tests that need no firmware image and nothing under emu/out/, so they run
+// on any checkout with node (npm run test:fast, a few seconds; npm run test:pure adds --facts). The recorded ISA vectors
+// (test/fixtures/isa_vectors.json) on both engines, the core's two tiers in lockstep and its length tables
+// (test_core.mjs), the pure sha256, the router's request bodies, the browser player's driver, result box and page
+// after a stop, the players' Card panel and session options (the card's reader, the card routes on a headless
+// Player, the browser's S-NVRAM host and its OPFS directories per build, the page's creative_dial), the scene stand-in's model, the decode-cache checks, the command-line parser of the checks and tools
+// (test_args.mjs), the worker purity rule (and no py-prefixed module or name), the firmware rules of
+// src/fw/facts.mjs (test_facts.mjs: firmware-optional, opt-in via --facts or npm run test:facts because scanning
+// unpacked/ takes ~2 min locally) and
+// the firmware map's units (test_fwmap.mjs: the machine's coverage option off and on, fwmap's decoder against the
+// interpreter's transfer forms, the coverage union, the block aggregation), the SCPU's clock, ports and link
+// (test_scpu.mjs), the HDMI port's device and sink (test_hdmi.mjs), the kind-3 VSC's COMPOSE on E122's and E118's boards (a
+// child per board, test_vsc3.mjs), kind 2's IMG planes on E137's board (test_vsc2img.mjs), the accelerometer stand-in's sample
+// (test_acc.mjs), the SD card model (SDHC and SDXC) and the FAT and exFAT readers (test_storage.mjs), the host's
+// writer of the card's FAT32 and exFAT volumes read back by those readers, and bin/card.mjs on a card the test makes
+// (test_cardfs.mjs cardfsUnits, cardCliTests), S-SUBJECT's
+// subject boxes and transform (test_subject.mjs), the DML engine's register file (test_mdet.mjs dmlUnits, S-DML),
+// the PDT / TRC unit's register file (test_pdt.mjs pdtUnits, S-PDT),
+// the A53's ISC node-4 service against the oracle's recorded exchanges (test_a53isc.mjs a53iscUnits, S-A53ISC),
+// the EMS1 engine's register file (test_ems1.mjs ems1Units, S-EMS1),
+// the OSD engine's picture runs across a row end (test_osdwrap.mjs osdWrapUnits, A-BMPWRAP),
+// the imgpro unit's register file and fills (test_imgpro.mjs imgproUnits, S-IMGPRO),
+// unit 11's register file (test_imgpro11.mjs imgpro11Units, S-IMGPRO11),
+// unit 12's register file and the pipeline block's still mode (test_imgpro11.mjs stillUnits, S-IMGPRO12, S-PIPESTILL),
+// the lab's baseline JPEG decoder and the pipeline block's register file (test_imgpipe.mjs jpegUnits, imgpipeUnits,
+// S-IMGPIPE),
+// S-MODPOST's rule, the guard's report of it and the object-name table's rule (test_modpost.mjs modpostUnits),
+// S-TAKERDY's rule (test_take_ready.mjs takeReadyUnits),
+// S-DISPQ's queue discipline (test_dispq.mjs dispqUnits), K-DISPTASK's option (test_disptask.mjs disptaskUnits),
+// S-HEAP's fill option's forms (test_heapfill.mjs heapFillUnits),
+// S-RELSEQ's S1 rule by the focus mode and S-SEQSTANDBY's rest test (test_fnlever.mjs fnLeverUnits),
+// the camera front end's control plane as cam.c's second init programs it, with the clock enables of the sensor's
+// power-on (test_camfe.mjs camFeUnits, S-CAMFE),
+// the lens serial controller, the deferred-call triggers and S-LENSMCU's replies (test_lens.mjs),
+// PER_SIO's served IIC transfers and the TG-5's charger (test_sio.mjs),
+// the debug API's argument checks, halt,
+// trace filters and live-route units (test_live.mjs liveUnits: a machine on a blank image), the call op's argument
+// checks and the exec trace's registers (test_call.mjs callUnits) and the session tool's call token's mid-function
+// forms (callTokenUnits), the machine's second core
+// on a blank image (test_cpu2.mjs coresUnits), the third (test_cpu3.mjs cores3Units), core 1 beside them (test_cpu1.mjs cores1Units), machine-owned time (test_mtime.mjs), its trace rules and edge
+// cases (test_debug.mjs traceRuleUnits: halfword device accesses, code on the lab stub, the bus window, code-fetch
+// faults, a watch hit in an interrupt entry) and the publication
+// audit's rules on a throwaway repository (test_pubaudit.mjs), and the SCPU's Cortex-M4 core: its decoder, executor and
+// exception model on hand-written vectors and the QEMU-recorded differential vectors (test_m4.mjs), and the SCPU's STM32L4
+// peripheral models one by one against the reference manual's register semantics (test_stm32l4.mjs stm32Units), and
+// the bridge that puts the SCPU's own firmware behind the link (test_scpum4.mjs scpuM4Units: its clock, the frame log
+// rebuilt from the wire, the byte mover), the lab's audio output and the synthesized shutter sound (test_audio.mjs
+// audioUnits: the events' checks, the queue and rings, publish_audio, the /api/audio route on the router and the
+// browser page, the clicks, S-SHUTTERSND's events), the audio hardware's units (test_audiohw.mjs audioHwUnits: the
+// audio port's registers, slots and interrupt, the sound IC's register file, the sink), the published site's files
+// and the browser player's download command (test_site.mjs), the patch overlays' rules on synthetic blocks (both
+// shapes of patches, digest-anchored runs, --main's runs), the lab's patch rules and audit, H-PATCHTASK's guard, the
+// patched build's state file and the --replay check of a patched session (test_patch.mjs patchUnits), the boot's
+// section loader on a synthetic block (the rules, the reader of what the boot loads, the machine's unloaded ranges:
+// test_sections.mjs sectionsUnits), the NAND the resource tables are read from
+// (test_resnand.mjs resnandUnits: the container's blocks at their load addresses, the browser's extract, the sound
+// area's builder, S-RESNAND's layer), S-NVRAM's choice, document, record and replay (test_nvram.mjs nvramUnits), and
+// the scripted session's token grammar, its Player inputs, the expects on fakes and bin/session.mjs's usage errors
+// (test_session.mjs sessionUnits), the firmware's setting names' rule and lookups (test_setnames.mjs setnamesUnits), its traces and stops: the tokens, the machine's exec probes on a blank image,
+// the live route's hit log and bin/session.mjs's usage errors for them (test_trace.mjs traceUnits), its stack captures,
+// dumps, the machine's CPU context and its new options (test_tools.mjs toolsUnits), the LOOKS.BIN reader with a film's
+// values (test_looks.mjs looksUnits), the look hooks' expectations from their source's tables (test_lookhooks.mjs
+// lookhooksUnits), the look code's readers and the halation pass's definition (test_lookcode.mjs lookcodeUnits), and
+// the caduceus-om3 release pins' checks on made-up folders (test_caduceus.mjs caduceusUnits), and the session's
+// card:out / card:in tokens (test_nocard.mjs nocardUnits), and the still's stage builders' read-set bookkeeping and
+// pins (test_stages.mjs stagesUnits, A-STAGEJOB).
+// bin/test.mjs runs all of these too, with everything else (and checks that every unit imported here is called there).
+// Also here and there, the small units: the memory map's rules at addRegion (test_mem.mjs memUnits).
+// The GIO key pins' groups on made-up pins (test_giokeys.mjs gioGroupUnits).
+// What a firmware file is, --main's patches from a .BIN container and the gate's reasons, on made-up bodies
+// (test_identify.mjs identifyUnits).
+// E-M1-Miii mods.json packs, --main's resource block and a container whose only change is its version field, on
+// made-up blocks (test_mods.mjs modsUnits).
+// The Stand-ins tab's rows: one for every label a session can report in use (test_standins.mjs standinsUnits).
+// What a picture is, said at the picture: the sentences and the two pages' copies (test_sources.mjs sourcesUnits).
+// The lab's call on a synthetic block of hand-written functions (test_slice.mjs sliceUnits).
+// The interrupt routes of the IRQs several cores attach, their lookup and the INTC-call rule on hand-written bytes
+// (test_irqroute.mjs irqRouteUnits).
+// The CPU's strictness faults as named assumptions in both modes (test_cpufaults.mjs cpuFaultUnits).
+//   node emu/bin/test-pure.mjs [--facts | --no-facts]
+import { vectors } from '../test/test_vectors.mjs';
+import { coreTests } from '../test/test_core.mjs';
+import { cpuFaultUnits } from '../test/test_cpufaults.mjs';
+import { purity } from '../test/test_pure.mjs';
+import { cache } from '../test/test_regress.mjs';
+import { shaTests, bodyTests, driverTests, resultBoxTests, pageTests, cardTests } from '../test/test_web.mjs';
+import { sceneUnits } from '../test/test_scene.mjs';
+import { factsTests } from '../test/test_facts.mjs';
+import { argsTests } from '../test/test_args.mjs';
+import { memUnits } from '../test/test_mem.mjs';
+import { gioGroupUnits } from '../test/test_giokeys.mjs';
+import { identifyUnits } from '../test/test_identify.mjs';
+import { modsUnits } from '../test/test_mods.mjs';
+import { standinsUnits } from '../test/test_standins.mjs';
+import { sourcesUnits } from '../test/test_sources.mjs';
+import { sliceUnits } from '../test/test_slice.mjs';
+import { fwmapUnits } from '../test/test_fwmap.mjs';
+import { scpuUnits } from '../test/test_scpu.mjs';
+import { hdmiUnits } from '../test/test_hdmi.mjs';
+import { vsc3Units } from '../test/test_vsc3.mjs';
+import { vsc2ImgUnits } from '../test/test_vsc2img.mjs';
+import { accUnits } from '../test/test_acc.mjs';
+import { storageUnits } from '../test/test_storage.mjs';
+import { subjectUnits } from '../test/test_subject.mjs';
+import { dmlUnits } from '../test/test_mdet.mjs';
+import { pdtUnits } from '../test/test_pdt.mjs';
+import { a53iscUnits } from '../test/test_a53isc.mjs';
+import { ems1Units } from '../test/test_ems1.mjs';
+import { osdWrapUnits } from '../test/test_osdwrap.mjs';
+import { imgproUnits } from '../test/test_imgpro.mjs';
+import { imgpro11Units, stillUnits } from '../test/test_imgpro11.mjs';
+import { jpegUnits, imgpipeUnits } from '../test/test_imgpipe.mjs';
+import { modpostUnits } from '../test/test_modpost.mjs';
+import { takeReadyUnits } from '../test/test_take_ready.mjs';
+import { dispqUnits } from '../test/test_dispq.mjs';
+import { disptaskUnits } from '../test/test_disptask.mjs';
+import { heapFillUnits } from '../test/test_heapfill.mjs';
+import { fnLeverUnits } from '../test/test_fnlever.mjs';
+import { camFeUnits } from '../test/test_camfe.mjs';
+import { lensUnits } from '../test/test_lens.mjs';
+import { sioUnits } from '../test/test_sio.mjs';
+import { liveUnits } from '../test/test_live.mjs';
+import { callUnits, callTokenUnits } from '../test/test_call.mjs';
+import { coresUnits } from '../test/test_cpu2.mjs';
+import { mtimeUnits } from '../test/test_mtime.mjs';
+import { cores3Units } from '../test/test_cpu3.mjs';
+import { cores1Units } from '../test/test_cpu1.mjs';
+import { traceRuleUnits } from '../test/test_debug.mjs';
+import { pubauditTests } from '../test/test_pubaudit.mjs';
+import { m4Units, m4Vectors } from '../test/test_m4.mjs';
+import { stm32Units } from '../test/test_stm32l4.mjs';
+import { scpuM4Units } from '../test/test_scpum4.mjs';
+import { siteTests } from '../test/test_site.mjs';
+import { audioUnits } from '../test/test_audio.mjs';
+import { audioHwUnits } from '../test/test_audiohw.mjs';
+import { patchUnits } from '../test/test_patch.mjs';
+import { sectionsUnits } from '../test/test_sections.mjs';
+import { resnandUnits } from '../test/test_resnand.mjs';
+import { nvramUnits } from '../test/test_nvram.mjs';
+import { cardfsUnits, cardCliTests } from '../test/test_cardfs.mjs';
+import { sessionUnits } from '../test/test_session.mjs';
+import { setnamesUnits } from '../test/test_setnames.mjs';
+import { traceUnits } from '../test/test_trace.mjs';
+import { toolsUnits } from '../test/test_tools.mjs';
+import { looksUnits } from '../test/test_looks.mjs';
+import { lookhooksUnits } from '../test/test_lookhooks.mjs';
+import { lookcodeUnits } from '../test/test_lookcode.mjs';
+import { caduceusUnits } from '../test/test_caduceus.mjs';
+import { nocardUnits } from '../test/test_nocard.mjs';
+import { stagesUnits } from '../test/test_stages.mjs';
+import { replayPhaseTests } from '../test/test_replay_phase.mjs';
+import { memprobeTests } from '../test/test_memprobe.mjs';
+import { vscRebaseUnits } from '../test/test_vsc_rebase.mjs';
+import { sessionLangUnits } from '../test/test_session_lang.mjs';
+import { pacingUnits } from '../test/test_pacing.mjs';
+import { checksTimeUnits } from '../test/test_checks_time.mjs';
+import { memSnapshotUnits } from '../test/test_mem_snapshot.mjs';
+import { webSelftestUnits } from '../test/test_web_selftest.mjs';
+import { slot2StatusUnits } from '../test/test_slot2_status.mjs';
+import { panelDoneUnits } from '../test/test_paneldone.mjs';
+import { debugInspectUnits } from '../test/test_debug_inspect.mjs';
+import { cycleUnits } from '../test/test_cycles.mjs';
+import { magnifyUnits } from '../test/test_magnify.mjs';
+import { sessionCliUnits } from '../test/test_session_cli.mjs';
+import { resPatchUnits } from '../test/test_respatch.mjs';
+import { debugCpu2Units } from '../test/test_debug_cpu2.mjs';
+import { webArgsUnits } from '../test/test_web_args.mjs';
+import { irqRouteUnits } from '../test/test_irqroute.mjs';
+
+let runFacts = false;
+for (const arg of process.argv.slice(2)) {
+  if (arg === '--facts') runFacts = true;
+  else if (arg === '--no-facts') runFacts = false;
+  else if (arg === '-h' || arg === '--help') {
+    console.log('usage: node emu/bin/test-pure.mjs [--facts | --no-facts]');
+    process.exit(0);
+  } else {
+    console.error(`test-pure.mjs: unknown option: ${arg}`);
+    console.error('usage: node emu/bin/test-pure.mjs [--facts | --no-facts]');
+    process.exit(2);
+  }
+}
+
+let bad = 0;
+const report = (name, r, passed = r.checks - r.bad.length, total = r.checks) => {
+  console.log(`${name}: ${passed}/${total}`);
+  r.bad.slice(0, 20).forEach((x) => console.log('  ', x));
+  bad += r.bad.length;
+};
+for (const engine of ['port', 'cached']) {
+  const r = vectors(engine);
+  console.log(`isa vectors (${engine}): ${r.pass}/${r.total}`);
+  for (const [f, l] of Object.entries(r.fails)) console.log('  ', f, l.length, l.slice(0, 3));
+  bad += r.total - r.pass;
+}
+const co = coreTests();
+console.log(`core: lockstep step() vs run(1) ${co.lockstep.cases - co.lockstep.bad.length}/${co.lockstep.cases} (${co.lockstep.faults} faulting), mutant 7 caught: ${co.mutant.bad.length ? 'yes' : 'NO'}; lengths over ${co.lengths.pairs} (op, p) pairs; udf07 ${co.bsch.checks - co.bsch.bad.length}/${co.bsch.checks}`);
+co.bad.forEach((x) => console.log('  ', x));
+bad += co.bad.length;
+report('CPU strictness faults as named assumptions, strict and lenient (src/core/cpufaults.mjs)', cpuFaultUnits());
+const ca = cache();
+report('decode-cache checks', { checks: ca.checks, bad: ca.bad });
+report('sha256', shaTests());
+report('request bodies', bodyTests());
+report('driver', await driverTests());
+report('wait_result', await resultBoxTests());
+report('page after a stop', await pageTests());
+report('Card panel and session options (web/cardfiles.mjs, the card routes, web/nvram.mjs, web/opfs.mjs, web/args.mjs)', await cardTests());
+report('the published site\'s files and the player\'s download command (bin/site.mjs, src/fw/updater.mjs)', siteTests());
+report('scene stand-in (S-SCENE)', sceneUnits());
+report('audio output and the shutter sound (src/lab/audio.mjs, S-SHUTTERSND)', await audioUnits());
+report('audio port, sound IC and sink (src/dev/audio.mjs, S-WM8946, src/lab/audiohw.mjs)', audioHwUnits());
+report('patch overlays: file shapes, digest-anchored runs, --main, block references, old bytes, overlaps, ranges, digests, the hook rule, the audit, H-PATCHTASK, H-PATCHFLUSH, a patched replay (src/fw/patch.mjs, src/lab/patchaudit.mjs)', patchUnits());
+report('the boot\'s section loader: the rules, what the boot loads, the unloaded ranges in the machine (src/fw/sections.mjs, S-STALERAM)', await sectionsUnits());
+report('the resource tables\' NAND: blocks at their load addresses, the extract, the sound area builder, S-RESNAND (src/fw/nand.mjs)', await resnandUnits());
+report('S-NVRAM: bin/play.mjs\'s choice, the document, the record and its replay (host/nvram.mjs, src/lab/nvramdoc.mjs)', await nvramUnits());
+report('command-line parser', argsTests());
+report('the memory map\'s rules at addRegion: offset alignment, the physical space, overlaps (src/core/mem.mjs)', await memUnits());
+report('the GIO key pins\' groups: two pins in one group share its words and IRQ; mismatched groups refused (src/dev/gio.mjs)', await gioGroupUnits());
+report('what a firmware file is: stock, another version, modified, unknown; --main on a .BIN container; the gate\'s reasons (src/fw/identify.mjs)', await identifyUnits());
+report('E-M1-Miii mods.json packs on the run-time image, --main\'s resource block, a container whose only change is its version field (test_mods.mjs)', modsUnits());
+report('the Stand-ins tab: a row for every label a session can report in use (src/lab/playapi.mjs standInRows)', await standinsUnits());
+report('what a picture is, said at the picture: the frame\'s and a taken picture\'s sentences, the pages\' copies (src/lab/sources.mjs)', await sourcesUnits());
+report('the lab\'s call on a synthetic block: derived frames, arguments, nested calls, the saved registers, typed faults (src/lab/hle.mjs HLE.call)', await sliceUnits());
+report('the scripted session: tokens, their Player inputs, the expects on fakes, bin/session.mjs\'s usage errors (host/session.mjs)', sessionUnits());
+report('the firmware\'s setting names: the block-2 table found by its form, its refusals, the lookups by id and name (src/fw/setnames.mjs)', setnamesUnits());
+report('the scripted session\'s traces and stops: tokens, the machine\'s exec probes, the live route\'s hit log (src/core/interp.mjs setProbes, src/debug/live.mjs)', await traceUnits());
+report('the scripted session\'s tools: stack captures, dumps, the machine\'s CPU context, the new options (test_tools.mjs)', await toolsUnits());
+report('a Caduceus film below the pixels: the LOOKS.BIN reader and its refusals, a film\'s settings and hooked reads (test_looks.mjs)', looksUnits());
+report('a Caduceus film\'s look hooks on their outputs: their source\'s tables, the hue and lightness records, the tone LUT, the split toning tables (test_lookhooks.mjs)', lookhooksUnits());
+report('Caduceus look code by calls: a LOOKS.BIN of the test\'s, their source\'s readers, the halation pass\'s definition on drawn frames (test_lookcode.mjs)', lookcodeUnits());
+report('caduceus-om3 release pins: a changed or missing file, an unpinned folder, an observation that differs (test_caduceus.mjs)', caduceusUnits());
+report('the session\'s card tokens: card:out, card:in and the second slot\'s, the Player input each sends (test_nocard.mjs)', nocardUnits());
+report('the still\'s stage builders: read sets, pins, the three bodies\' tables and the pins that agree between them (test_stages.mjs, A-STAGEJOB)', stagesUnits());
+report('firmware map units (coverage option, decoder, union, blocks)', fwmapUnits());
+report('SCPU clock, ports, link pins and the sub-CPU (S-SCPUDEV)', scpuUnits());
+report('HDMI port: transmitter, hot-plug pin, sink (S-HDMISINK)', hdmiUnits());
+report('kind-3 VSC COMPOSE on E122\'s and E118\'s boards (planes, palette groups, order codes, scaler, levels, refusals, the line compare)', vsc3Units());
+report('kind-2 IMG planes on E137\'s board (format 3 decode and blend, alpha off, the refusals: format 0, scaled, level, window, unwritten)', vsc2ImgUnits());
+report('accelerometer sample (S-ACCSAMPLE)', accUnits());
+report('SD card and FAT / exFAT readers (S-SDCARD, refs/fat.mjs, refs/exfat.mjs)', storageUnits());
+report('the host\'s card writer on FAT32 and exFAT, read back by refs/ (src/lab/cardfs.mjs)', cardfsUnits());
+report('bin/card.mjs on a card the test makes: ls, put, get, mkdir, rm, refusals and usage errors', cardCliTests());
+report('subject frames: the scene\'s subject boxes, DISP_FRAME\'s transform taken back (S-SUBJECT)', subjectUnits());
+report('the DML engine\'s register file: images, output area, completion, refusals (S-DML)', dmlUnits());
+report('the PDT / TRC unit\'s register file: resets, images, results, completions, refusals (S-PDT)', pdtUnits());
+report('the A53\'s ISC node-4 service against the oracle\'s recorded sccore, socket and CGI exchanges (S-A53ISC)', a53iscUnits());
+report('the EMS1 engine\'s register file: tables, images, results, completions, refusals (S-EMS1)', ems1Units());
+report('the OSD engine\'s picture runs across a row end: drawn as one stream, counted, the refusals kept (A-BMPWRAP)', osdWrapUnits());
+report('the imgpro unit\'s register file: the fills, their bytes and ends, refusals (S-IMGPRO)', imgproUnits());
+report('unit 11\'s register file: the start pair, the end and its IRQ, refusals (S-IMGPRO11)', imgpro11Units());
+report('unit 12\'s register file and the pipeline block\'s still mode: storage, the still\'s go kept, refusals (S-IMGPRO12, S-PIPESTILL)', stillUnits());
+report('the lab\'s baseline JPEG decoder against the independent one (src/lab/jpeg.mjs, refs/jpeg.mjs)', jpegUnits());
+report('the pipeline block\'s and the JPEG codec\'s register file: a decode, its bytes and end, refusals (S-IMGPIPE)', imgpipeUnits());
+report('S-MODPOST: the posts it takes, the guard\'s report, the object-name table (src/lab/camapp.mjs, src/fw/facts.mjs objectNameId)', await modpostUnits());
+report('S-TAKERDY: the take requests it follows with TAKE\'s event or leaves unanswered (src/lab/camapp.mjs take_ready_rule)', await takeReadyUnits());
+report('S-DISPQ\'s queue: posts in an open DISPLAY run kept for the outermost run\'s end, in order (src/lab/dispq.mjs)', await dispqUnits());
+report('K-DISPTASK\'s option: lab by default, task, refusals (src/lab/disptask.mjs)', await disptaskUnits());
+report('S-HEAP\'s fill option: off, a hex word, refusals (src/lab/play.mjs heapFill)', heapFillUnits());
+report('S-RELSEQ\'s S1 by the focus mode (HALF_AF) and S-SEQSTANDBY\'s rest test (src/lab/camapp.mjs)', await fnLeverUnits());
+report('the camera front end\'s control plane: the second init\'s program, A-CAMFE-1 / 2, SSG1\'s command unit (A-CAMFE-3 / 4), refusals (S-CAMFE)', camFeUnits());
+report('the lens serial controller, deferred-call triggers and the lens (S-LENSMCU)', lensUnits());
+report('PER_SIO\'s served IIC transfers and the TG-5\'s charger (S-SIOIIC, S-CHARGER)', sioUnits());
+report('debug API: argument checks, halt, trace filters, live route', await liveUnits());
+report('debug API: the call op\'s argument checks, the exec trace\'s registers (src/debug/call.mjs)', callUnits());
+report('the session tool\'s call token: entry=, stop=, frame= and call:@FILE (host/session.mjs)', callTokenUnits());
+report('the machine\'s second core: core numbers, local RAM, interleave, bank 2\'s request (src/core/cores.mjs)', await coresUnits());
+report('machine-owned time: the device event scheduler, the timer units on it, instructions moving the lab clock (src/dev/sched.mjs)', await mtimeUnits());
+report('the machine\'s third core: core numbers, a turn each, bank 3\'s request, snapshot (src/core/cores.mjs, src/dev/intc.mjs)', await cores3Units());
+report('the machine\'s core 1: core numbers, a turn each, bank 1\'s request (src/core/cores.mjs, src/dev/intc.mjs)', await cores1Units());
+report('debug API: trace rules and edge cases (halfword device accesses, stub code, bus window, fetch faults, interrupt entry)', traceRuleUnits());
+report('publication audit (throwaway repository, made-up firmware)', await pubauditTests());
+report('Cortex-M4 core: decoder, executor, exceptions (hand-written)', m4Units());
+{ const v = m4Vectors(); report(`Cortex-M4 core against QEMU's recorded vectors (${v.cases} cases)`, v); }
+report('SCPU STM32L4 peripheral models (RCC, FLASH, GPIO / EXTI, U(S)ART, DMA, I2C, SPI, timers, RTC, ADC)', stm32Units());
+report('the SCPU\'s own firmware behind the link: clock, frame log from the wire, byte mover', scpuM4Units());
+report('replay across power cycle: Player phase transitions and Play.init wait predicate', replayPhaseTests());
+report('host memory probe: main and worker isolate sampling (OM_HOST_MEM)', await memprobeTests());
+report('VSC channel LINE_NS rebase on running channel (F05)', vscRebaseUnits());
+report('scripted session --lang option units (bin/session.mjs, host/session.mjs)', sessionLangUnits());
+report('Player pacing and timing paths (BEHIND_NS re-anchor, 20 ms queue wait, --idle wall)', pacingUnits());
+report('checks.mjs portable /usr/bin/time RSS parsing and command selection (F40)', checksTimeUnits());
+report('memSnapshot skipping unmutated read-only ROM pages (F25)', memSnapshotUnits());
+report('web pages ?selftest=1 Card panel coverage (web/play.html, web/index.html)', await webSelftestUnits());
+report('second card slot HLS media status word under camapp 1 (units)', slot2StatusUnits());
+report('S-PANELDONE gate flag-satisfaction checks (src/lab/menu.mjs)', panelDoneUnits());
+report('debug API non-mutating breakpoints and watchpoints inspection ops', debugInspectUnits());
+report('static ES dependency cycle gate across emu/src (0 cycles)', cycleUnits());
+report('E147 AEL/AFL (0x120b) control wiring, H-ADINIT E146/E147, and envVar helper', magnifyUnits());
+report('session CLI --cpu2 / --camapp / --play-native options (bin/session.mjs, host/session.mjs)', sessionCliUnits());
+report('resource-block (0101) patch extraction, diff and summary (src/fw/respatch.mjs)', resPatchUnits());
+report('live debug API cpu2 inspection op (src/debug/live.mjs)', debugCpu2Units());
+report('browser player cpu2 / camapp / play_native URL args and session text (web/args.mjs, web/ui.mjs)', webArgsUnits());
+report('interrupt routes of the shared IRQs (src/fw/irqroute.mjs)', irqRouteUnits());
+if (runFacts) {
+  const fa = factsTests();
+  report(`firmware facts (${fa.models} unpacked main blocks)`, fa);
+}
+const pu = purity();
+report('purity', { checks: pu.files, bad: pu.bad });
+console.log(bad ? `FAILED (${bad})` : 'all passed');
+process.exit(bad ? 1 : 0);

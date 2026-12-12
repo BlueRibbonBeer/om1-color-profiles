@@ -1,0 +1,198 @@
+# emu architecture
+
+How emu is built, the rules it follows, what counts as ground truth, which design choices are worth keeping, and the
+architectural findings that are still open. The user and developer guide is [README.md](README.md); known departures
+from the hardware are in [FIDELITY-NOTES.md](FIDELITY-NOTES.md); what the tests compare with is in README.md "Tests".
+
+## Overview
+
+At the bottom, the CPU (`src/core/cpu.mjs`), the decode-cache interpreter (`src/core/interp.mjs`) and the paged memory
+(`src/core/mem.mjs`) are ES-module singletons: a realm holds at most one machine. `createMachine()` (`src/machine.mjs`)
+re-initialises the realm and returns a closure-based facade guarded by a generation counter. It builds the address map
+of the model's board (`src/fw/board.mjs`) and constructs the lab devices: the interrupt controller, the timer and the
+shared lab clock, the VSC display compositor, the OSD engine, the bus window, the lab stub, the SCPU interface and,
+with the machine's hdmi option, the HDMI port, and with its audio option the audio port and the SCA page
+(`src/dev/`). The devices' debug windows and doorbells sit in guest-addressable memory.
+
+`Simulator` (`src/lab/sim.mjs`) sits on top of the machine. It still speaks gdbstub-shaped text packets for registers
+and run control, and its Stats and harness digests hash that traffic. The HLE labs form an eight-class inheritance
+chain (`HLE < OsdLab < DisplayLab < GuiMixin(DisplayLab) < TextDisplayLab < MenuLab < NavLab < PlayLab`). They install
+address-keyed hooks and named stand-ins, run the firmware's own uITRON kernel natively (K-native), and drive the
+devices through CPU-store doorbells. Every E143 address the lab names goes through `A()` (`src/fw/model.mjs`), which
+translates it to the running model's build (`src/fw/ports.mjs`, written by `bin/port.mjs`).
+
+`Player` / `PlaySession` (`src/lab/player.mjs`, `src/lab/play.mjs`) turn inputs into lab operations. One router
+(`PlayApi`, `src/lab/playapi.mjs`) serves a node host (an HTTP main thread plus a `worker_threads` lab running
+`Player.run`, `host/`) and a browser host (a page plus a module Worker running an async driver, `web/`). A JSON-lines
+debug protocol (`src/debug/`) serves `bin/debug.mjs`. A session emits sound for its host's page only where the host
+plays it (`src/lab/audio.mjs`: PCM events the Player hands over after each tick, `GET /api/audio` on both hosts).
+
+Verification has three parts: emu's own regression reference (`bin/golden.mjs`, `golden.json`: every scenario reduced
+to screen, devices, stops and harness layers), the checks judged on their own exit status (`bin/checks.mjs`,
+`checks/runs.json`), and the unit and regression suites with their fixtures (`test/`, the ISA vectors in
+`test/fixtures/`, the checks' pinned data in `checks/fixtures/`). `bench`, `snapgate` and `webgate` compare a run
+with itself (slicing, snapshot detours, the browser Worker against node).
+
+Measurement sits beside verification: `bin/fwmap.mjs` (`fwmap/`) maps the main block statically into functions and
+source modules, runs golden's workload with the machine's `coverage` option on (`OM_COVERAGE`,
+`checks/lib/coverage.mjs`), and reports what ran per module and per subsystem block (the labels of
+`fwmap/E143.labels.json`). The option is a hook in the core: `step()` and the interpreter's decode call the collector
+with the pc, HLE's stub dispatch with the stand-in's name; null by default, so a run without it is unchanged.
+
+```
+hosts    web/  page.mjs <-> worker.mjs + Driver      host/  playcli (HTTP) <-> labworker (Player.run)      bin/debug (CLI, JSON-lines)
+           |                                           |                                                    |
+app      Player / PlaySession  ---- PlayApi (shared router) ----                                debug/Protocol -> Debugger
+           |
+labs     PlayLab < NavLab < MenuLab < TextDisplayLab < GuiMixin(DisplayLab) < DisplayLab < OsdLab < HLE
+           |   hooks Map<rtaddr,[fn,name]>, stand-ins, Kernel/NativeKernel, rtos, irq, doorbell stubs; A() per model
+harness  Simulator  (in-process gdbstub text: 'g'/'G'/'c'/'s'; Stats + HarnessDigest)
+           |
+machine  createMachine(): board address map, device wiring, cont/resume/step, snapshot/restore, generation guard
+           |
+core     cpu.mjs (R, S, step)   interp.mjs (decode cache, run, TB-look irq timing)   mem.mjs (page tables, buffer, DIRTY)
+dev      intc  timer(+Clock)  vsc/vsccompose  engine  bus  stub  scpu  hdmi, audio (options)   (debug windows + doorbell MMIO in guest space)
+sub-CPU  core/m4/ (Cortex-M4; reference and decode-cache tiers)  core/m4/periph/ (STM32L4 peripherals, board, Stm32l4 machine)   apart from the lab: bin/m4smoke, bin/scpu
+support  fw/ (olyfw, labfw, models, ports, xmap, facts, board)   util/ (bytes, hex, show, equal, parse, tally, tracejson)   trace/   debug/
+verify   test/ (bin/test.mjs, bin/test-pure.mjs, fixtures/)   checks/ (runs.json, fixtures/)   scenarios/   golden.json   bin/*gate
+measure  bin/fwmap.mjs + fwmap/ (static map, coverage via createMachine's coverage option, report by module and block)
+```
+
+## Design rules
+
+- **Unported paths throw.** A device or harness path that is not modelled throws `Unported`
+  with its source name. Devices log, write stderr and raise BUS on unknown widths, offsets or values instead of
+  returning 0. Behaviour without firmware evidence is reported as an error or a fault, never guessed.
+- **References stay independent.** The checks' references (`refs/`: the menu reference, font, settings, the OSD
+  bitmap encoder and raster, the MT19937 generator with CPython-compatible seeding, the reference compositor, the
+  ISA-manual expectations) import only `refs/`, and `src/` and `scenarios/` import neither `refs/` nor `checks/`
+  (`test/test_pure.mjs` enforces both). A reference takes the lab's data modules (`src/lab/menudata.mjs`,
+  `src/lab/resources.mjs`) as arguments, so it does not share the lab's code path.
+- **No firmware and no run output is committed.** Firmware images, unpacked blocks, traces, device vectors and frames
+  live outside git or under `emu/out/` (gitignored), or as sha256 manifests. What is committed from the firmware is
+  small and derived: the register and name table `checks/fixtures/om1-vsc-regs.h`, the digests and short observations
+  of `checks/fixtures/` and `golden.json`. The replayed scenarios' inputs (`scenarios/calls/`) carry call arguments
+  only; the osd scenario's, which carry memory copied out of the image, are generated at run time. The browser player
+  takes the firmware only from the user's own file.
+- **The tooling fails loudly.** It fails on a missing scenario or input file, a stale trace, a format mismatch and an
+  empty comparison, and every gate has negative controls that show it would catch a planted error.
+
+## Ground truth
+
+In order of authority:
+
+1. **The firmware's own code, executed natively.** Wherever emu runs firmware code instead of a stand-in, the firmware
+   decides. Every stand-in removed moves the lab closer to it.
+2. **Silicon documentation.** The MN103 ISA manual (`BLOBS.md` says where to get it), the UDF spec
+   (`docs/om1-udf-spec.md`) and the 5,322 ISA vectors in `test/fixtures/isa_vectors.json` (3,392 from GDB 15.2's
+   `sim/mn10300`, 468 from that simulator corrected per the manual, 712 from the manual, 750 from the UDF spec). Where
+   emu's model chooses something the manual does not say (TB-layout interrupt looks, undefined-flag tracking, faults on
+   undefined results), the manual wins and the choice is recorded as an assumption.
+3. **Camera observations.** Photos or HDMI captures of the rear screen and EVF, settings read back from a camera,
+   timings measured on one. Nothing in the repository uses one yet; `docs/ROADMAP.md` "Hardware validation" lists the
+   items they would settle.
+4. **emu's recorded outputs** (`golden.json`, `checks/fixtures/`): regression baselines. They say what the lab did
+   when they were recorded, so an unintended change is caught; they are not a specification. A change grounded in 1-3
+   updates them with its reason (README.md "Tests").
+
+## Strengths to keep
+
+- **Memory fast path.** 64 KiB page tables (`RP` / `WP`) cover 4 GiB with one lookup per access. RAM write entry is
+  enabled lazily. MMIO trace, watchpoints and the stub live only on the slow path (a watch demotes its page), so a
+  disabled feature costs nothing on the hot path (`src/core/mem.mjs`).
+- **Proportional reset and snapshot cost.** `DIRTY` tracking makes reset and snapshot scale with what was written
+  (`src/core/mem.mjs`).
+- **Self-modifying code and the decode cache.** Self-modifying code is invalidated by physical offset in 256-byte
+  chunks using per-chunk version numbers (the `0x6` / `0xA` DRAM aliases share backing offsets, making invalidation
+  correct by construction without reverse-list bookkeeping). The decode cache is structure-of-arrays typed arrays
+  (monomorphic, GC-free), and `CODEPG` keeps non-code writes fast (`src/core/interp.mjs`). The SCPU's Cortex-M4 does
+  the same with a version per 256-byte page of each backing buffer (flash and its boot alias share theirs): a write
+  makes a code page's version new, and a decoded instruction hits only at the version it was decoded at
+  (`src/core/m4/dcache.mjs`, `bus.mjs`).
+- **Precise faults.** Every instruction completes all its memory accesses before it writes registers, with a defined
+  count rule, so the state after a fault is well defined and a retry is reliable (`src/core/cpu.mjs`). A 400,000-state
+  `step()` against `run(1)` differential found no divergence and caught an injected mutant (`test/test_core.mjs`).
+- **Sliced execution.** Budgeted `cont` / `resume` / `abort` give the same interrupt looks and stop points as one
+  unsliced continue, the right base for a synchronous emulator inside event-loop hosts (`src/machine.mjs`).
+- **Fail-loud lifecycle.** Generation, `live()`, a sticky HostStopped and `notPaused` guards still allow post-mortem
+  reads (`src/machine.mjs`, `src/dev/intc.mjs`, `src/dev/vsc.mjs`).
+- **Determinism.** `src/core`, `src/dev` and `src/machine.mjs` use no host time or randomness apart from the stats
+  clock. Wall time enters only through injected clocks for stats and pacing. Checks draw from a seeded MT19937 with
+  CPython-compatible seeding and draws (`refs/mt19937.mjs`). IRQs are a synchronous level model with an idempotent
+  `setLine`. Session logs record `lab_ns` per input, and `--replay` turns idle off and replays by lab time
+  (`src/lab/player.mjs`).
+- **Clock model.** The lab clock is a pull-based discrete-event model (`next` / `fire` / `publish`) in integer ns with
+  an "event in the past" assertion (`src/dev/timer.mjs`); with the `time` option, a device event scheduler is one of
+  its sources and the instructions move it (`src/dev/sched.mjs`).
+- **Reflective device snapshots.** New fields are covered automatically, unknown class instances are refused with a
+  field path, and restore writes in place so external references stay valid (`src/debug/snapshot.mjs`).
+- **Narrow device interface.** `{read, write, romdWrite, fetch, dbgRead, dbgWrite}` plus a BUS sentinel turned into a
+  CPU fault. DMA goes through the bus's span checks with `markDirty` / `invalidateRange` (`src/dev/bus.mjs`).
+- **HLE division of labour.** Firmware code runs natively (the uITRON kernel, the GUI tasks, the camera application,
+  the OSD and VSC drivers, the settings store), and JS supplies named stand-ins and observers at the edges. Assumptions
+  are checked against the image at install time (`is_call_to`, byte signatures, post-boot IVAR and KCB checks;
+  `src/lab/play.mjs`, `src/lab/kernel.mjs`), and model facts are read from each firmware by rules (`src/fw/facts.mjs`).
+- **Worker safety by injection.** `rom`, `createHash`, `clock` and `writeOutputs` arrive through `env`, and
+  `test_pure` enforces purity on `src`, `scenarios`, `refs` and `web`. The container reader takes `read(offset, len)` and
+  streams a 240 MB `.BIN`; the browser verifies the checksums and the model's digests and revalidates its OPFS cache
+  (`src/fw/olyfw.mjs`, `src/fw/labfw.mjs`, `web/opfs.mjs`).
+- **Transport-agnostic interfaces.** `PlayApi.handle(req)` serves both node HTTP and the browser Worker. The debug
+  `Protocol` is transport-free JSON with typed errors that do not end the session, and trace-file switching is
+  transactional (`src/debug/protocol.mjs`).
+- **Host threading.** The node host keeps HTTP on the main thread and the lab in a worker, with SharedArrayBuffer flags
+  and zero-copy frame transfer; the browser has one-frame-in-flight acknowledgement backpressure (`host/labworker.mjs`,
+  `web/worker.mjs`).
+- **Non-perturbing debugger.** `Debugger.attach` bypasses the Simulator's packet accounting, so attaching never
+  perturbs Stats or the harness digests (`src/debug/debugger.mjs`).
+
+## Open findings
+
+An architecture review listed the findings below, numbered F01-F40 and C01-C05 (`docs/ROADMAP.md` cites them by number);
+three findings about verification code that has since been removed (F33-F35) are left out. The work on the open ones is
+planned in `docs/ROADMAP.md` "Emulator architecture".
+
+| Finding | Status |
+|---|---|
+| F01 CPU, interpreter and memory are realm singletons | open, conditional: one machine per realm suffices today |
+| F02 the lab drives the machine through gdbstub text, and the harness digests hash that traffic | partly fixed (2026-11-26): `Simulator` adds a binary register fast path and `HLE` caches incremental breakpoint tables (~1.4x–2x speedup alongside F28's versioned decode cache); a full typed machine port is roadmap phase 2 |
+| F03 interrupt delivery follows a TB-layout look model, not instruction boundaries | defect fixed (an undecidable case no longer kills the machine); phase 3 opt-in (2026-12-01): the machine option `acceptAny` (`bin/session.mjs --irq any`, `OM_MACHINE=acceptAny=1`) looks at every instruction boundary with no TB-layout refusal, and the labs' kernels open the gate wherever PSW IE and IM allow, CPU 0's stand-in stubs excepted (H-IRQSTUB); A-ACCEPT, A-ENTRY and A-RTI-WINDOW settled in the ISA spec 11.6. On E143 (start, S1, S2) every record equals the default's and 181 of 10,580 CPU 0 acceptances move into the tasks (X, `test/test_irqany.mjs`). Default since 2026-12-02: `createMachine`, the Simulator, `bin/session.mjs`, `bin/play.mjs` and the browser player (`--irq any`, `?irq=any`) accept at every boundary, H-IRQSTUB in the stand-ins; the TB-layout model and H-IRQGATE stay selectable (`--irq tb`, `OM_MACHINE=acceptAny=0`) and are what `test/test_irq.mjs` and check_irq's harness mutant exercise. Sessions on E143, E146, E139, E118, E120, E122 and E144 (start, S1, S2, PLAY, MENU) give equal records under both; on E147 four steps end one TFT frame (16.68 ms) apart, because H-IRQGATE held the timer interrupts raised during a DISPLAY run's vsync wait until the idle point, which put that run's OSD engine work one frame later (FIDELITY 2.1, X). Open: removing the look model (`tbPosition`, the refusals, the rings) once the baselines have moved |
+| F04 harness device commands travel through a single-stepped guest store | open, phase 2 |
+| F05 device configuration lives in debug-window bytes without write notification | fixed (2026-11-26): `src/dev/vsc.mjs` tracks `curLineNs` per channel and rebases `frameStart` in `chanSync` when `LINE_NS` or `LINE_NS_EVF` changes on a running channel (`test/test_vsc_rebase.mjs`) |
+| F06 the machine owns no simulated time; the lab clock moves only through VSC doorbells | partly fixed (2026-12-01); the default of the player, the web player, `bin/session.mjs` and `host/session.mjs` since 2026-12-03, and of `createMachine` itself since the same day's next round (below; `--time lab` and `OM_MACHINE=time=lab` keep the lab clock alone): with `createMachine`'s `time` option (`bin/session.mjs --time machine`) CPU 0's instructions move the lab clock at a stated rate (A-INSNTIME), the device event scheduler (`src/dev/sched.mjs`) holds the devices' own events and the timer units (`src/dev/timer.mjs`, `src/dev/timer2.mjs`) run on it; E143 reaches the shooting screen with it (`test/test_mtime.mjs`, `docs/om1-intc-timer-spec.md` section 6). Across cores (2026-12-02): every core's instructions move the clock (A-CORETIME: one timeline, the cores' turns in sequence), another core's turn is sliced where events fall due, and an interrupt request rising for an asleep core is a scheduled event that wakes it before CPU 0's next instruction (A-COREWAKE: IPIs and device lines alike); E143 with CPU 2 native runs the open, S1 / S2, the menu and playback with it, also with `--irq any`, every step's GUI state and frame equal to the default's (X). The pull sources of the lab clock (VSC, DML, PDT, EMS1, imgpro, imgpipe, audio, A/D) already run on machine time through the clock's `next()` and the commits; SD and DDC complete at once, with no firmware timeout to schedule (spec section 6). The player and `--replay` (2026-12-02): `bin/play.mjs --time machine [--insn-ns NS]`, the web player's `?time=machine`, `bin/session.mjs` and `host/session.mjs` all pass it as a Player option (`Player.opts()` names it only when not `lab`; `PlaySession` makes the machine's time option of it), session.json's args record it, and a `--replay` of a session.json naming another time is refused (`replayTimeRefusal`); a replay under machine time puts the inputs in the same order and GUI states, each up to a few us after its logged lab time (X: 3,620 ns, an idle slice ending at an instruction boundary past its target), so it is not bit-exact (`test/test_mtime.mjs` mtimeReplay). Re-measured on the current defaults (X, 2026-12-02, CPU 2 and CPU 3 native, `--irq any`): E143's open, S1 / S2, the menu and playback took 295.6 M instructions (CPU 0 264.6 M, CPU 2 16.3 M, CPU 3 14.8 M), 591 ms of the 13.38 s (13.08 s on lab time), 86,036 events of which 25,819 core wakes; the same GUI states and frames as on lab time for that path, the EVF with the eye switch, the dials and the mode dial, power off and a restart, a menu walk, `--camapp 3` with S1 / S2 and playback, `OM_EMU_DISPLAY=task`, and on E146, E147, E118 and E129 (open, S1 / S2, menu, playback); the live player keeps pace 1. The default (2026-12-03): `PlaySession`'s `time` defaults to `machine` (`src/lab/play.mjs`), as do `bin/play.mjs` / `host/playcli.mjs`, `bin/session.mjs` / `host/session.mjs` and the web player (`web/args.mjs`); `Player.opts()` names `time` only when it is `lab`; `createMachine`'s own `time` option then stayed null by default; since the next round it defaults to `TIME_DEFAULT` (`src/machine.mjs`; `time: null` is lab time, `OM_MACHINE=time=lab` for the checks, `bin/run.mjs`, `bin/nav.mjs` and `bin/debug.mjs`), so the raw machine, the Simulator's nav labs, the checks' labs and golden's nav sessions run on machine time too; the kernel lab's stop on two interrupt levels presented together at the idle point (`strict_levels`) holds only on lab time, the CPU's level priority deciding on machine time as in the time mode, and the check units whose references count lab time from the lab's doorbells alone run on lab time (check_irq I7 and I9, check_display's register level; `docs/ROADMAP.md` phase 4). H-LABWAIT (`src/dev/sched.mjs` MachineTime.hold, `src/lab/kernel.mjs`): the lab's own code in its waits moves no time (the idle point's signal and the lab task's return, its next wait call to the idle point when nothing ran since, the step records' GUI-state readings and the debug API's call op; the other cores take no turn in it), the lab's RUN_TO_EVENT is rung one instruction's time short of its limit (its own store takes that time), and S-EXPOSE plans after an input but not after a wait token; with both a `--replay` is bit-exact under machine time (X: E143's S1 / S2 session's four key inputs at exactly their logged lab times, before 3,620 ns late; `test/test_mtime.mjs` mtimeReplay). With K-DISPVSYNC (the DISPLAY task's vsync waits in the kernel, `src/lab/disptask.mjs`, the default on E143, E146 and E147) the idle point's moves of lab time while such a wait is open (`idle_time`, in a settle and a step's `vsync_rest`) are the same RUN_TO_EVENT: under machine time they run to the lab clock's next device event (the scheduler's or a pull source's), ending one instruction past it as every ELAPSE run an event stops does, never a jump of the lab clock of their own, so a session whose WAIT steps settle on with the wait open and a `--replay` whose one wait runs through it meet the firmware at the same instruction (X, 2026-12-03: mtimeReplay's session, 74 blocked waits, 785 idle moves, the keys at their logged lab times). Holding the lab's doorbell stores instead stopped E142's open and E120's menu format with an IRQ presented and not accepted at the idle point (X; why is ?), so none is held. The rate stays A-INSNTIME, 2 ns per instruction (I): the firmware's clock code names a 576 MHz PLL K (`[Caution]PLLK != 576MHz!!!`, printed from `0x50063fb1` for clock 25, D) and has a `per_sysclk_change_cpu_clk`, but the CPU clock it selects and the cores' cycles per instruction are not read (?); `docs/om1-intc-timer-spec.md` section 6. The tests the default moves are listed in `docs/ROADMAP.md` phase 4. Open: the rate measured (phase 5), why a held doorbell store leaves an IRQ unaccepted at the idle point |
+| F07 the product runtime reproduces CPython, glibc and http.server behaviour | fixed: plain JS values throughout (`src/util/py*` is gone, `test/test_pure.mjs` keeps it so), plain JSON on the HTTP API and in the session logs, node's own errors and stacks |
+| F08 the checks report bare boolean predicates (`checks/lib/pred.mjs`) | fixed: every comparison is `eq(got, want)` (`checks/lib/eq.mjs`); per site results with the first failing pairs, beside the RNG tape, in each run's output directory (`bin/checks.mjs`) |
+| F09 no firmware-free test tier | fixed: `bin/test-pure.mjs` |
+| F10 hosts classify errors as "lab error or crash" | fixed: the browser Worker fails the session on `Unported` / `HostStopped` and a restart recovers |
+| F11 firmware facts are literals spread across modules; node entry points did not validate the image | fixed: node loads refuse an image that is not the model's; facts are read by rules (`src/fw/facts.mjs`) |
+| F12 hooks are a flat address-keyed Map any layer rewrites | partly fixed (`hook()` refuses the wrong address notation; `wrap()`); an owner-aware registry is phase 2 |
+| F13 every entry point hand-builds an untyped env bag | open, phase 2 |
+| F14 one Player, two loop shapes, with hosts reaching into Player internals | open, conditional |
+| F15 dependency direction is unconstrained and inverted in places | partly fixed (2026-11-26): all circular dependencies in `emu/src/` are eliminated (`src/dev/vscdefs.mjs`, `src/lab/patchaudit.mjs`) and enforced at 0 cycles by `test/test_cycles.mjs`; broader layer-direction rules stay open, conditional |
+| F16 instruction semantics are implemented twice, with hand-maintained derived lists | partly fixed: `test/test_core.mjs` runs the two in lockstep and checks the length and transfer tables |
+| F17 lab features form an eight-class inheritance chain | signature drift fixed; composition instead of the chain is phase 2 |
+| F18 negative-control mutants are compiled into product code | open, phase 2 |
+| F19 machine options travel through a realm-global array and import side effects | partly fixed: the Simulator passes `env.machine` (`mutant`, `oneInsn`, `coverage`) to `createMachine` and `OM_MACHINE` (and `OM_COVERAGE`) is parsed at first use; the options still travel in the untyped env bag (F13) |
+| F20 board and SoC constants are hard-coded across core, memory and interpreter | largely addressed by the multi-model work: per-model boards (`src/fw/board.mjs`) and address tables (`src/fw/ports.mjs`) |
+| F21 devices self-register into the global address table; the lab stub is special-cased | open, conditional |
+| F22 the debug-window and doorbell ABI is defined on both the device and the harness side | open, phase 2 (`src/dev/vscdefs.mjs` deduplicated device-side VSC constants; remaining device/harness debug-window ABIs are phase 2) |
+| F23 no single owner of machine state | open, conditional |
+| F24 snapshots are live object graphs; lab sessions have no checkpoints | open: measure start-up cost first |
+| F25 every snapshot copies the ROM view and all eagerly dirtied windows | fixed (2026-11-26): `memSnapshot` / `memRestore` skip unmutated read-only `K_ROM` pages (`test/test_mem_snapshot.mjs`) |
+| F26 the only instruction clock is a register the harness rewrites | partly fixed (2026-12-01), opt-in: with the `time` option the machine counts the instructions itself (`timeState().retired`, every core's since 2026-12-02, `timeState().per` by core) from the counters' value at each run's or step's start, so a harness write of register 15 moves no time (`test/test_mtime.mjs`); register 15 itself is unchanged. Since 2026-12-02 the player's and the web player's `--time machine` count the same way (the summary's and the status's stand-ins name A-INSNTIME), and since 2026-12-03 that is their default and `createMachine`'s (F06); the lab's own wait code and the debug API's calls are not counted as time (H-LABWAIT, `timeState().held`) |
+| F27 one device interrupt can be delivered by two different mechanisms | open, phase 4 (native delivery). Inventory (2026-12-02, `emu/FIDELITY-NOTES.md` 2.4): the lab-delivered sources of the kernel stand-in's `deliver` are the VSC channels' vsync IRQs 48 / 50, the OSD engine's 310, the audio port's 43 under H-AUDTIME and the DML's 285. Re-measured (X, 2026-12-02, on the current defaults; E143's open, S1 / S2, menu and playback; a wrapper counting `_deliver`'s own handler calls apart from its native syncs, and the controller's presentation trace): the lab delivered only IRQ 50 (80) and 48 (3) with `--time machine`, all inside display runs: 80 at the vsync OlyEvWt stand-in (its flags 0x104 and 0xb7) and 3 at OlyTaSS's ADVANCE; on lab time 79 and 4, with `--time machine` plus `OM_EMU_DISPLAY=task` 77 and 3 (IRQ 50 77, 48 3); IRQ 50 came 699 to 705 times through its vector, 310 (165 to 168) and 43 (4) only through their vectors, among about 19,200 CPU 0 acceptances. The earlier count of 43 as lab-delivered is not reproduced (a count that takes in `_deliver`'s syncs of the native log shows such stray IRQs, X). Machine time removes none of the 83: the stand-ins that take them move the clock themselves inside a display run that cannot dispatch away (C04), with the DISPLAY task too; retiring them is the vsync wait running natively in a display run on a firmware task (K-DISPTASK's), the DISPLAY task's work. The handler calls of unmodelled devices (PER_SIO, the slave ASIC's file side, the power task's completions, the hot shoe, CPU 3's MDET service) stay until those devices exist |
+| F28 the decode cache helps only inlined forms | partly fixed (2026-11-26): `src/core/interp.mjs` replaces SMC reverse lists with 256-byte chunk version numbers, paired with `HLE` incremental breakpoint caching and `Simulator`'s binary register fast path (~1.4x–2x speedup); expanding cached forms stays open |
+| F29 error classification uses several overlapping mechanisms | fixed (`FirmwareError` is a `RuntimeError`; the class tree is tested) |
+| F30 status, frame and log synchronisation is implemented twice | open, conditional |
+| F31 the debug API cannot attach to a running session | fixed: the live route (`src/debug/live.mjs`: debug inputs on the play session's queue, `POST /api/debug`, `bin/debug.mjs --attach`); its limits in `docs/ROADMAP.md` "Debug API follow-ups" |
+| F32 a tick or continue cannot be cancelled from inside | open, conditional |
+| F36 harness-owned guest memory is scattered constants with no guards | depth guard added; the scratch layout is unchanged |
+| F37 VSC register tables load lazily from fixed image offsets | comment fixed; open, conditional |
+| F38 IRQ line updates are mixed into view publication | open, conditional |
+| F39 scenario runner and play workload exist in both `bin/` and `web/` | open, conditional |
+| F40 the checks and gates hard-code Linux facilities | fixed (2026-11-26): `bin/checks.mjs` `--measure` detects GNU vs BSD/macOS `/usr/bin/time` portably (`test/test_checks_time.mjs`) |
+| C01 the CPU stops on every exceptional event and has no architectural exception path | partly fixed (2026-12-01): the strictness faults (undefined flags, the PSW write window, reserved PSW bits, DIV/DIVU by 0 and overflow, the UDF float specials) are named assumptions in `src/core/cpufaults.mjs` behind `--cpu-faults strict\|lenient` (strict stops as before; lenient, the default since 2026-12-02, completes them and counts the hits in the play status and session.json's `cpu_faults`; `emu/FIDELITY-NOTES.md` 3.2, `test/test_cpufaults.mjs`); since 2026-12-02 the memory-model artefacts of `emu/FIDELITY-NOTES.md` 3.6 too: lenient makes CPU 0's page 0x5000 its local RAM (A-FLASHRAM, D: the firmware stores there on every core), stores the interrupt entry's pushes as `step()`'s stores (strict keeps QEMU's silent drop) and fetches through the bus window from a live-view range (A-LVFETCH, I); a session's step records carry the hits it met (`cpu_faults`), and E143 from boot through S1, S2, the menu and playback gives the same records under both modes with no hit (X, `test/test_cpufaults.mjs` lenientSession). Lenient is the default since 2026-12-02 (`createMachine`, the Simulator, `bin/play.mjs`, `bin/session.mjs`, the web player; no stock session hits an assumption, E144 with an exFAT card hits A-CPU-DIV0, X), strict pinned where the faults are the point (check_isa's vectors, check_irq, check_perf's stepped runs, `bin/debug.mjs`, the start probe; `emu/FIDELITY-NOTES.md` 3.6, `docs/ROADMAP.md` phase 3). Exception entry for the faults that remain (undefined encodings, misalignment, bus faults, TRAP) stays phase 3 |
+| C02 the SoC has four CPUs; emu structurally has one | partly fixed (2026-11-26): CPU 2 runs natively by default on E143 (`--cpu2 auto`, `src/core/cores.mjs`, `src/lab/cpu2.mjs`) with multi-core `snapshot()`/`restore()`, retiring `S-CPU2` and `S-AUDCPU2` (opt-in via `--cpu2 stand-in`); CPUs 1 and 3 and other bodies' secondary cores remain open |
+| C03 no hardware anchor below the ISA level | open, phase 5 (camera evidence) |
+| C04 K-native runs firmware task bodies on harness stacks, outside kernel scheduling | partly fixed (2026-12-02), the default on E143, E146 and E147 (`OM_EMU_DISPLAY=auto`; `lab` keeps the runs): the DISPLAY task runs as a kernel task scheduled by the firmware's kernel, its queue posted and drained natively (K-DISPTASK, `src/lab/disptask.mjs`); the lab's one remaining command, the start's OPEN, is the firmware's synchronous send on the lab task (H-DISPSEND), and S-DISPQ keeps only the replies to queue 6; the start, S1, S2, playback and the menu (E143, E146, E147), 4.1.9's race, `--cpu3 native` (no S-DISPQ3) and the `--hdmi on` plug (the line time at cmd 45's end on the task) give the lab runs' frames (X, `test/test_disptask.mjs`; `docs/hle-gaps/4.1.md` 4.1.9). Control camapp 3 with `--hdmi on` runs on the task since 2026-12-03 (A-HDMIDDCW, `docs/hle-gaps/4.1.md` 4.1.22). Open: the other bodies' DISPLAY loops, the touch task's loop in a display run (S-TPSEND), DISPLAY_CHANGE's synchronous stand-in, then the other stand-ins (phase 4) |
+| C05 no standard reverse-engineering endpoint | open: an RSP endpoint only if someone needs gdb |
+| N1 `PlaySession.trim` cut the interrupt controller's log while the kernel still indexed it | fixed |

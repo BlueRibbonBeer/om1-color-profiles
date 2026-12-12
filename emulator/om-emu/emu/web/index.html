@@ -1,0 +1,401 @@
+<!doctype html>
+<!-- The browser player: shares web/ui.mjs and web/ui.css with web/play.html, with an api() that talks to web/worker.mjs
+     over postMessage (web/page.mjs) instead of HTTP, frames that are RGBA drawn into the canvas, and the
+     firmware file input and the cache line added. The .BIN is read in this browser and never uploaded. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OM-Emu (browser)</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="ui.css">
+</head>
+<body>
+<div class="wrap">
+<h1>OM-Emu <select id="model" aria-label="camera model" title="The camera model: another one reloads this page on it"></select>
+  <small id="sub">emulated in this browser (emu in a Web Worker)</small></h1>
+<div class="toolbar" id="fwbar">
+  <label class="tb">Firmware .BIN <input type="file" id="fwfile" accept=".BIN,.bin"></label>
+  <button class="tb" id="fwcache" disabled>Start from the cached firmware</button>
+  <button class="tb" id="fwclear">Forget the cached firmware</button>
+  <span class="note" id="fwstatus"></span>
+</div>
+<details class="fwhelp" id="fwhelp" open>
+  <summary>Where to get <span id="fwname">the firmware</span></summary>
+  <p>The player runs the camera's own firmware file, which this site does not hold: choose it above or drop it anywhere
+  on this page. It is read in this browser and never uploaded.</p>
+  <p>OM System's <a href="https://explore.omsystem.com/c/en/firmware" target="_blank" rel="noopener">firmware page</a>
+  lists the releases but offers no <code>.BIN</code>: its update tools fetch the file from OM System's update service.
+  That service and its download server send no CORS headers (checked 2026-10-29), so this page cannot fetch the file
+  for you, and it goes through no relay. In a terminal (macOS or Linux), this command asks the same service and saves
+  <code id="fwbin">the file</code> in the current directory:</p>
+  <pre id="fwcmd"></pre>
+  <button class="tb" id="fwcopy">Copy the command</button>
+  <p class="note">The service hands out each camera's latest release only: if OM System has published a newer one than
+  the release this player runs, the player refuses it and names the file it needs. The download is subject to OM
+  Digital Solutions' software licence, which the service's reply carries. With the repository cloned,
+  <code id="fwnode">node emu/bin/fetch-fw.mjs</code> does the same and also unpacks the blocks for the node tools.</p>
+</details>
+<div class="toolbar" id="optbar">
+  <span class="lbl">Start options</span>
+  <label class="tb" title="--hdmi on: the HDMI port modelled (E143, E146, E147); the Card, HDMI and session options panel then plugs a sink in (S-HDMISINK); an unplug is refused (A-HDMI-1)"><input type="checkbox" id="opt-hdmi"> HDMI port</label>
+  <label class="tb" title="PER_ROTATE natively (E143, E146, E147; H-ROTINIT; checked by default, rotate=off in the query when unchecked): the camera's orientation from the accelerometer, and the tilt input all the way round (the GUI lays the level gauge out for portrait)"><input type="checkbox" id="opt-rotate"> Orientation</label>
+  <label class="tb" title="lens=stand-in: S-LENS, the lens record written by the lab, in place of the native lens (the default on E143, E146 and E147: the lens tasks and drivers against S-LENSMCU as the 12-40mm F2.8 PRO, docs/hle-gaps/4.4.md 4.4.2, 4.4.3); the other bodies always have S-LENS"><input type="checkbox" id="opt-lens"> Stand-in lens</label>
+  <label class="tb" title="S-NVRAM (on by default; nvram=0 in the query when off): the camera's settings and clock kept in this browser (OPFS) between sessions, one document per model (patched firmware keeps its own), in place of S-SETSAVE: a camera whose clock was set starts without the date prompt; off, every start is a blank camera"><input type="checkbox" id="opt-nvram"> Keep the settings</label>
+  <button class="tb" id="nvclear">Forget the kept settings</button>
+  <label class="tb" title="S-SDCARD's capacity (card_size, in GiB): the card the session starts with, in memory while this player runs. Above 32 GiB an SDXC card, which E143's firmware formats exFAT (docs/hle-gaps/4.8.md 4.8.6); the Card panel reads it with refs/exfat.mjs">Card <select id="opt-card" aria-label="card size">
+    <option value="">8 GiB SDHC</option><option value="64">64 GiB SDXC</option><option value="128">128 GiB SDXC</option></select></label>
+  <label class="tb" title="--patch FILE: a JSON patch file (emu/README.md &quot;Patch overlays&quot;) applied in this browser to the stock blocks after they are checked: every patch's old bytes must be the stock block's and no two may overlap (a digest-anchored file, caduceus-om3's patch.json: its before and after digests must be the stock block's and the result's), else the start is refused; what such a file holds that the lab does not apply is listed. The status then shows a patched line with the patched block's sha256. The file is read here, never uploaded or cached">Patch <input type="file" id="opt-patch" accept=".json,application/json" aria-label="patch file"></label>
+  <span class="note" id="optnote">Fixed for the session once it starts.</span>
+</div>
+
+<div class="cam" id="cam">
+  <div class="top">
+    <div class="col"><div class="lbl">Mode</div>
+      <div class="mode" id="mode" title="Mode dial: click a position to turn the dial to it">
+        <div class="now" id="modeval">–</div>
+      </div>
+      <div class="modestep"><button class="b wired" data-mode="-1" title="Mode dial: the previous position (PageDown)" aria-label="mode dial previous">◀<kbd>PgDn</kbd></button><button class="b wired" data-mode="+1" title="Mode dial: the next position (PageUp)" aria-label="mode dial next">▶<kbd>PgUp</kbd></button></div></div>
+    <div class="col"><div class="lbl">Power</div><button class="b" data-ctl="power" id="powerbtn">ON</button></div>
+    <div class="col"><div class="lbl">Top</div><div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="b" data-ctl="afmeter">AF/⊡</button><button class="b" data-ctl="drive">Drive</button><button class="b" data-ctl="bkt">BKT</button></div></div>
+    <div style="flex:1"></div>
+    <div class="col"><div class="lbl">REC</div><button class="b" data-ctl="rec" style="color:#ff5d5d">●</button></div>
+    <div class="col"><div class="lbl">ISO / ±</div><div style="display:flex;gap:6px"><button class="b" data-ctl="iso">ISO</button><button class="b" data-ctl="exp">±</button></div></div>
+    <div class="col"><div class="lbl">Main dial</div><div class="dial" data-dial="main" title="Main dial (EVT_ST_CHANGE_MAIN_DIAL): [ and ] or the mouse wheel; which physical dial it is, is not known"><button data-d="-1">−</button><button data-d="1">+</button></div></div>
+    <div class="col"><div class="lbl">Shutter</div><div style="display:flex;gap:6px;align-items:center">
+      <button class="b" data-ctl="s1" title="half press (F)">½</button><button class="b shutter" data-ctl="s2" title="full press (Space)"></button></div></div>
+  </div>
+  <div class="mid">
+    <div class="col">
+      <button class="b" data-ctl="menu">MENU</button>
+      <button class="b" data-ctl="play">▶</button>
+      <button class="b" data-ctl="delete">Del</button>
+      <div class="lbl" style="margin-top:12px">Monitor</div>
+      <div class="switch"><button class="b" data-ctl="monitor">Hinge</button></div>
+      <span class="mono" id="monstate"></span>
+      <button class="b" data-ctl="rotate">Rotate</button>
+    </div>
+    <div>
+      <div class="evf">
+        <button class="b" data-ctl="lv">LV</button>
+        <div class="eyecup" id="eyecup">EVF</div>
+        <button class="b" data-ctl="eye" title="eye sensor (N)">Eye</button>
+      </div>
+      <div class="screen" id="screen">
+        <div id="poster"></div>
+        <canvas id="cv" width="900" height="600"></canvas>
+        <div class="ovl" id="ovl">starting…</div>
+      </div>
+    </div>
+    <div class="col">
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="b" data-ctl="afon">AF-ON</button>
+        <button class="b" data-ctl="lever" title="Fn lever (\)">Lever</button>
+      </div>
+      <div class="lbl">Sub dial</div>
+      <div class="dial" data-dial="sub" title="Sub dial (EVT_ST_CHANGE_SUB_DIAL): , and . or Shift + mouse wheel; which physical dial it is, is not known"><button data-d="-1">−</button><button data-d="1">+</button></div>
+      <button class="b" data-ctl="lvkey">|●|</button>
+      <div class="lbl">Multi-selector</div>
+      <div class="joy">
+        <button class="b" data-ctl="js_ul">◤</button><button class="b" data-ctl="js_up">▲</button><button class="b" data-ctl="js_ur">◥</button>
+        <button class="b" data-ctl="js_left">◀</button><button class="b" data-ctl="js_press">●</button><button class="b" data-ctl="js_right">▶</button>
+        <button class="b" data-ctl="js_dl">◣</button><button class="b" data-ctl="js_down">▼</button><button class="b" data-ctl="js_dr">◢</button>
+      </div>
+      <button class="b" data-ctl="info">INFO</button>
+      <div class="pad">
+        <span></span><button class="b" data-ctl="up">▲</button><span></span>
+        <button class="b" data-ctl="left">◀</button><button class="b ok" data-ctl="ok">OK</button><button class="b" data-ctl="right">▶</button>
+        <span></span><button class="b" data-ctl="down">▼</button><span></span>
+      </div>
+      <button class="b" data-ctl="lock">Lock</button>
+    </div>
+  </div>
+  <div class="front"><div class="lbl">Front</div><button class="b" data-ctl="front1">Fn ▲</button><button class="b" data-ctl="front2">Fn ▼</button>
+    <div class="note" style="margin-left:auto">Mouse on the monitor = touch (TFT only).</div></div>
+</div>
+
+<div class="status" id="status">
+  <span class="phase" id="phase">starting</span><span class="spin" id="spin"></span>
+  <span><b>model</b> <span id="s-model">–</span></span>
+  <span><b>GUI</b> <span id="s-gui">–</span></span>
+  <span><b>screen</b> <span id="s-screen">–</span></span>
+  <span><b>panel</b> <span id="s-panel">–</span></span>
+  <span><b>device</b> <span id="s-dev">–</span></span>
+  <span><b>layout</b> <span id="s-layout">–</span></span>
+  <span><b>lab</b> <span id="s-lab">–</span></span>
+  <span><b>pace</b> <span id="s-pace">–</span></span>
+  <span><b>latency</b> <span id="s-lat">–</span></span>
+  <span class="last"><b>last</b> <span id="s-last">–</span></span>
+</div>
+<div id="s-a15" class="a15line"></div>
+<div id="s-source" class="note"></div>
+<div id="s-patch" class="patchline"></div>
+<div id="errbox"></div>
+<div class="toolbar">
+  <button class="tb" id="restart">Restart</button>
+  <button class="tb" id="pause">Pause time</button>
+  <button class="tb" id="quit">Quit</button>
+  <button class="tb" id="sound" title="The lab's sound (S-SHUTTERSND: the mechanical shutter's, synthesized), played once a key or a click on this page has started it">Sound on</button>
+  <div class="legend"><span><i style="border-color:var(--wired)"></i>wired</span><span><i style="border-color:var(--decoded)"></i>decoded only</span>
+    <span><i style="border-color:var(--none);border-style:dashed"></i>not wired</span></div>
+</div>
+<details class="scene" id="scene">
+  <summary>Scene and image sensor (S-SCENE stand-in)</summary>
+  <p class="note">The camera's sensor, image pipeline, AF and release are not modelled. This stand-in renders a synthetic scene
+  (layers at three distances, a thin lens on a Four Thirds sensor, the exposure triangle) into the live-view bank, and the
+  firmware's own through-image API shows it on the IMG1 plane (it needs A15). S1 focuses on the layer under the AF point
+  S2 records a capture with the exposure in use and REC starts and ends a clip: all three are the stand-in's, not the firmware's.
+  The firmware's camera application answers S1 and S2 itself (the date prompt, the shooting information, the focus
+  confirmation, the capture display for the shutter time in use, the rec view), with the modules' notifications of a release
+  stood in (S-RELSEQ). REC records with the mode dial at Movie (position 7) after the LLPSW firmware key (Firmware keys, 1.1.4 0x121c) is
+  released; with LLPSW pressed, as the lab's idle image has it, the application refuses the key's function.</p>
+  <div class="grid">
+    <label><span>Live view</span><select id="sc-lv"><option value="0">off</option><option value="1">on</option></select><output></output></label>
+    <label><span>Scene</span><select id="sc-preset"><option value="static">static (park)</option><option value="moving">moving (rider, ball)</option><option value="chart">test chart</option><option value="race">race (two motorcycles)</option></select><output></output></label>
+    <label><span>Brightness</span><input id="sc-ev" type="range" min="-2" max="18" step="0.5" value="12"><output></output></label>
+    <h4>Lens</h4>
+    <label><span>Focal length</span><input id="sc-focal" type="range" min="8" max="150" step="1" value="25"><output></output></label>
+    <label><span>Aperture</span><select id="sc-ap"></select><output></output></label>
+    <label><span>Focus</span><input id="sc-focus" type="range" min="0" max="100" step="1" value="42"><output></output></label>
+    <label><span>AF point x</span><input id="sc-afx" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
+    <label><span>AF point y</span><input id="sc-afy" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
+    <h4>Exposure</h4>
+    <label><span>Mode</span><select id="sc-mode"><option value="auto">auto (shutter)</option><option value="manual">manual</option></select><output></output></label>
+    <label><span>Shutter</span><select id="sc-sh"></select><output></output></label>
+    <label><span>ISO</span><select id="sc-iso"></select><output></output></label>
+    <label><span>Compensation</span><input id="sc-comp" type="range" min="-3" max="3" step="0.3" value="0"><output></output></label>
+    <h4>Layers (back to front)</h4>
+    <div id="sc-layers" style="display:contents"></div>
+  </div>
+  <div class="read" id="sc-read"></div>
+  <p class="note">Subject detection: the scene's subjects are its patterns' (the moving scene's rider and the race
+  scene's two motorcycles stand for motorsport subjects, the motorcycles' helmets for their parts); the scene takes no
+  subjects of its own at run time. The camera's own setting chooses the kind (id 1682, 1
+  motorsports to 5 animals: its menu, or the debug API's token SET:1682=1), and while it names the kind of a subject the
+  live view shows, DISP_FRAME draws the frames natively from MDET's own frame table: on the OM-1, CPU 3's MDET runs
+  natively on the scene's subjects as the engine's records and reports a subject from its seventh frame (elsewhere
+  S-SUBJECT writes the table where MDET would).</p>
+  <div class="read" id="sc-subject"></div>
+</details>
+<details class="scene ports" id="cardpanel">
+  <summary>Card, HDMI, tilt and the session's options</summary>
+  <p class="note" id="sess-line">reading the session…</p>
+  <div class="row"><span class="lbl">HDMI</span>
+    <button class="tb" id="hdmi-plug" disabled>Plug in</button><button class="tb" id="hdmi-unplug" disabled>Unplug</button>
+    <span class="note" id="hdmi-state"></span></div>
+  <div class="row"><span class="lbl">Card</span>
+    <button class="tb" id="card-remove" disabled>Take out</button><button class="tb" id="card-insert" disabled>Put in</button>
+    <button class="tb" id="card-read">Read the card</button>
+    <span class="note" id="card-state"></span></div>
+  <div class="row"><span class="lbl">Tilt</span>
+    <label class="note">roll <input type="range" id="tilt-roll" min="-45" max="45" step="1" value="0"> <output id="tilt-roll-v">0°</output></label>
+    <label class="note">pitch <input type="range" id="tilt-pitch" min="-45" max="45" step="1" value="0"> <output id="tilt-pitch-v">0°</output></label>
+    <span class="note">the tilt input: the accelerometer's sample (S-ACCSAMPLE; E143, E146, E147), which the level gauge follows; which way each sign turns the camera is not known (A-ACC-3). All the way round with PER_ROTATE (the default, H-ROTINIT), which turns the gauge for portrait; within 45 degrees with rotate off</span></div>
+  <p class="note">Take out and Put in are the card inputs (S-MEDIA: the card switch changes as a body's does, UI_IN decodes it
+  and the firmware unmounts and mounts the card; E143). The list is the card's sectors read between the lab's steps with
+  the independent FAT and exFAT readers (refs/fat.mjs, refs/exfat.mjs: refs/volume.mjs picks one by the card's boot
+  sector), not through the firmware: a file being written can show as it was before, and the card out of the slot is
+  the settled view. Pictures are decoded with the independent JPEG decoder (refs/jpeg.mjs).
+  <span id="card-source"></span></p>
+  <div id="card-files" class="cardfiles"></div>
+  <div class="cardview" id="card-view" hidden><div class="note" id="card-caption"></div><canvas id="card-canvas" width="1" height="1"></canvas></div>
+</details>
+<div class="tabs" id="tabs">
+  <button data-tab="keys" class="sel">Keys</button><button data-tab="screens">Screens</button>
+  <button data-tab="fw">Firmware keys</button><button data-tab="touch">Touch log</button><button data-tab="events">Event log</button>
+  <button data-tab="standins">Stand-ins</button>
+</div>
+<div class="tab sel" id="tab-keys"></div>
+<div class="tab" id="tab-screens"></div>
+<div class="tab" id="tab-fw"></div>
+<div class="tab" id="tab-touch"><div class="log" id="touchlog"></div></div>
+<div class="tab" id="tab-events"><div class="log" id="eventlog"></div></div>
+<div class="tab" id="tab-standins"></div>
+</div>
+
+<script>
+// Opened as a file (file://), the browser refuses the module script below and its Worker, so nothing would answer the
+// firmware input: say so, and how to serve the page.
+if (location.protocol === 'file:') {
+  document.getElementById('fwfile').disabled = true;
+  document.getElementById('fwstatus').textContent = 'This page does not run from file://: serve emu/ on localhost, for example '
+    + 'python3 -m http.server -d emu 8000 --bind 127.0.0.1, and open http://127.0.0.1:8000/web/index.html';
+}
+</script>
+<script type="module">
+import { PagePlayer } from './page.mjs';
+import { $, esc, createPlayerUI } from './ui.mjs';
+import { MODEL_LIST, modelDoc } from '../src/fw/modeldoc.mjs';
+import { fetchCommand } from '../src/fw/updater.mjs';
+const PP = new PagePlayer();
+window.__player = PP;
+let drawn = null;                 // the frame on the canvas: {seq, sha16, device, w, h}
+
+// What the frame and a taken picture are, in words: src/lab/sources.mjs SOURCES, verbatim (test/test_sources.mjs checks
+// it), picked as its frameSource and pictureSource pick, by the device shown and the stand-ins in use
+const SOURCES = {"frame":{"tft":{"off":"the lab's TFT frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has not been on in this session: it holds no live-view image","on":"the lab's TFT frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has been on in this session: what the image plane holds (the live view, and the frame held for the rec view and playback) is S-SCENE's, its drawn scene or black (its live view off or stopped, a picture taken without it), not a sensor image and not the camera's development"},"evf":{"off":"the lab's EVF frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has not been on in this session: it holds no live-view image","on":"the lab's EVF frame: the VSC model's composite of the planes the firmware programmed, not a capture of a panel; S-SCENE's live view has been on in this session: what the image plane holds (the live view, and the frame held for the rec view and playback) is S-SCENE's, its drawn scene or black (its live view off or stopped, a picture taken without it), not a sensor image and not the camera's development"}},"picture":{"header":"A picture taken in this session is the firmware's own file header (its Exif filled from S-EXIFPRM's inputs) followed by the lab's JPEG (S-JPEGENC): S-SCENE's frame at the capture with each 8 x 8 block its mean (black without the live view), not the camera's development. A file put on the card from elsewhere is what it was.","file":"A picture taken in this session is S-RECFILE's file, a JPEG the lab encodes, with no EXIF: S-SCENE's frame at the capture with each 8 x 8 block its mean (black without the live view), not the camera's development. A file put on the card from elsewhere is what it was."}};
+function showSources(s) {
+  const used = new Set(s.stand_ins || []), dev = s.device === 'evf' ? 'evf' : 'tft';
+  $('s-source').textContent = s.device ? 'What this picture is: ' + SOURCES.frame[dev][used.has('S-SCENE') ? 'on' : 'off'] : '';
+  $('card-source').textContent = used.has('S-JPEGENC') ? SOURCES.picture.header : used.has('S-RECFILE') ? SOURCES.picture.file : '';
+}
+
+// The model: src/fw/model.mjs reads ?model= here as the Worker does (web/page.mjs gives it this page's query), and throws
+// for a code MODELS does not have; then no Worker starts and the picker offers the models. A pick reloads the page with
+// ?model=CODE and its other options kept: that model's firmware comes from its own cache in this browser (web/opfs.mjs)
+// or from its .BIN.
+const MODEL = await import('../src/fw/model.mjs').then((m) => modelDoc(m.MODEL), (e) => ({ error: e.message }));
+
+const ui = createPlayerUI({
+  canvasOpts: { willReadFrequently: true },
+  api: (path, body) => PP.api(path, body),
+  drawFrame(r, { cv, g, seq, dev }) {
+    const { w, h, rgba } = r.frame;                  // RGBA from the Worker (web/frame.mjs), drawn as it is
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    g.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), w, h), 0, 0);
+    drawn = { seq, sha16: r.headers.get('X-Frame-Sha'), device: dev, w, h };
+    PP.ackFrame(seq);
+  },
+  audioEvents: (r) => (r.audio ?? []).map((e) => [e, e.samples]),
+  goneText: 'stopped (the session has ended; reload the page to start again)',
+  onStatus(s) {
+  showSources(s);
+  },
+  getModel: () => MODEL,
+  hdmiHow: 'reload the page with the HDMI port start option (?hdmi=on; E143, E146, E147)',
+  sessionHow: 'These are fixed when the session starts: the start options above the camera (the page\'s query: hdmi=on, rotate=off, lens=stand-in, nvram=0, card_size=GiB).',
+  cardApi: (p) => PP.api(p),
+  async drawCardImage(r, canvas) {
+    const w = +r.headers.get('X-Image-Width'), h = +r.headers.get('X-Image-Height'), rgba = await r.bytes();
+    canvas.width = w; canvas.height = h;
+    canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), w, h), 0, 0);
+  },
+  postPagetest: (R) => ui.api('/api/pagetest', R),
+});
+
+// ---- firmware and start (the browser player) ------------------------------------------------------------------------
+const Q = new URLSearchParams(location.search);
+const ARGS = {};
+for (const k of ['lang', 'device', 'a15', 'start', 'tab', 'idle', 'touch', 'us_clock', 'compose', 'hdmi', 'audio', 'rotate', 'cpu2', 'irq', 'time', 'camapp', 'play_native', 'lens', 'card_size', 'creative_dial']) if (Q.has(k)) ARGS[k] = Q.get(k);
+for (const k of ['no_bgdraw', 'debug_api']) if (Q.get(k) === '1') ARGS[k] = true;
+// the kept settings (S-NVRAM) are on unless the query says nvram=0, as bin/play.mjs keeps them unless --nvram off
+if (Q.get('nvram') !== '0') ARGS.nvram = true;
+// the start options (HDMI port, PER_ROTATE, the stand-in lens, kept settings): the query's, changed here until the
+// start (the query follows, so a reload keeps them); kept settings: checked by default, nvram=0 in the query when
+// unchecked; PER_ROTATE: checked by default (rotate auto, on where the body has it), rotate=off when unchecked
+const START_OPTS = [['opt-hdmi', 'hdmi', 'on'], ['opt-rotate', 'rotate', 'on'], ['opt-lens', 'lens', 'stand-in'], ['opt-nvram', 'nvram', '1']];
+const START_OFF = { nvram: '0', rotate: 'off' };     // the options checked by default: their query value when unchecked
+for (const [id, k, on] of START_OPTS) {
+  const off = START_OFF[k];
+  $(id).checked = off !== undefined ? Q.get(k) !== off : Q.get(k) === on;
+  $(id).onchange = (e) => {
+    if (k === 'nvram') { if (e.target.checked) { Q.delete(k); ARGS[k] = true; } else { Q.set(k, off); delete ARGS[k]; } }
+    else if (off !== undefined) { if (e.target.checked) { Q.delete(k); delete ARGS[k]; } else { Q.set(k, off); ARGS[k] = off; } }
+    else if (e.target.checked) { Q.set(k, on); ARGS[k] = on; } else { Q.delete(k); delete ARGS[k]; }
+    history.replaceState(null, '', '?' + Q.toString());
+  };
+}
+// the patch file (src/fw/patch.mjs): its text for the boot (ARGS.patch {name, text}, or {name, error} when the read
+// failed: the Worker then refuses the boot rather than start the stock firmware); not in the query, a file is chosen
+// again after a reload. patchRead: the read in flight, which the start waits for
+let patchRead = null;
+$('opt-patch').onchange = (e) => {
+  const f = e.target.files[0];
+  if (!f) { delete ARGS.patch; patchRead = null; return; }
+  patchRead = f.text().then((text) => { ARGS.patch = { name: f.name, text }; }, (err) => { ARGS.patch = { name: f.name, error: String(err?.message ?? err) }; $('optnote').textContent = `the patch file could not be read: ${err.message}`; });
+};
+// the card's size: the query's card_size (a size the menu does not offer is added to it; the Worker refuses one the
+// card does not take), changed here until the start
+{
+  const sel = $('opt-card'), q = Q.get('card_size');
+  if (q && ![...sel.options].some((o) => o.value === q)) sel.add(new Option(`${q} GiB`, q));
+  sel.value = q ?? '';
+  sel.onchange = () => {
+    if (sel.value) { Q.set('card_size', sel.value); ARGS.card_size = sel.value; } else { Q.delete('card_size'); delete ARGS.card_size; }
+    history.replaceState(null, '', '?' + Q.toString());
+  };
+}
+$('nvclear').onclick = () => PP.worker && PP.worker.postMessage({ type: 'clear-nvram' });
+const fwStatus = (t) => { $('fwstatus').textContent = t; };
+const MiB = (n) => (n / 2 ** 20).toFixed(1) + ' MiB';
+let bootError = null;                // the message of a boot that failed (the file input is offered again)
+let noOpfs = null;                   // why this browser keeps nothing (no OPFS), from the Worker's cache answer
+PP.onEvent = (m) => {
+  if (m.type === 'boot-failed') {
+    started = false; bootError = m.message;
+    $('fwfile').disabled = false; $('fwfile').value = ''; startOpts(true);
+    PP.worker.postMessage({ type: 'cache-info' });
+    fwStatus('could not start: ' + m.message);
+    $('ovl').textContent = 'could not start: ' + m.message + '\nchoose the firmware .BIN above, or the model it is for'; $('screen').classList.add('show-ovl');
+  }
+  else if (m.type === 'error' && m.message === bootError) return;
+  else if (m.type === 'error') { fwStatus('error: ' + m.message); $('ovl').textContent = 'error: ' + m.message; $('screen').classList.add('show-ovl'); }
+  else if (m.type === 'progress' && m.stage === 'unpack') fwStatus(`unpacking ${m.name} (${MiB(m.size)}) in this browser…`);
+  else if (m.type === 'progress' && m.stage === 'firmware') fwStatus(`firmware ${m.from === 'cache' ? 'from the cache in this browser' : m.manifest ? 'unpacked and cached in this browser' : `unpacked in this browser, not cached (${m.cache_error ?? 'no cache asked for'})`}: main code ${MiB(m.rom)}, resources ${MiB(m.res)}${m.nand ? `, NAND extract ${MiB(m.nand)}` : ''} (${JSON.stringify(m.T)} ms)`);
+  else if (m.type === 'progress' && m.stage === 'cache') {
+    $('fwcache').disabled = !m.manifest || started; if (m.manifest) $('fwhelp').open = false;
+    if (m.manifest && bootError === null) fwStatus(`cached firmware: ${m.manifest.bin.name} (${MiB(m.manifest.bin.size)}); choose or drop a .BIN to replace it`);
+    // a browser without OPFS (web/opfs.mjs unsupported): the player runs from the .BIN alone, nothing is kept
+    noOpfs = m.opfs ?? null;
+    if (noOpfs) {
+      $('fwclear').disabled = $('nvclear').disabled = $('opt-nvram').disabled = true;
+      $('optnote').textContent = `This browser keeps no settings: ${noOpfs}.`;
+      if (bootError === null && !started) fwStatus(`Choose or drop the camera's firmware file (${MODEL.bin}) at each visit: ${noOpfs}, so it is not cached. It is read here; nothing is uploaded.`);
+    }
+  }
+  else if (m.type === 'progress' && m.stage === 'cache-cleared') { $('fwcache').disabled = true; fwStatus('the cached firmware is gone from this browser'); }
+  else if (m.type === 'progress' && m.stage === 'nvram-cleared') $('optnote').textContent = 'the kept settings, the stock build\'s and every patched build\'s, are gone from this browser (a running session with them keeps its own until it saves again)';
+  else if (m.type === 'progress' && m.stage === 'nvram-error') $('optnote').textContent = 'S-NVRAM: a save was not kept in this browser: ' + m.message;
+};
+const startOpts = (on) => { for (const id of [...START_OPTS.map(([i]) => i), 'opt-card', 'opt-patch']) $(id).disabled = !on || (id === 'opt-nvram' && !!noOpfs); };
+$('model').innerHTML = (MODEL.error ? '<option value="" disabled>choose a model</option>' : '') +
+  MODEL_LIST.map((m) => `<option value="${esc(m.model)}">${esc(m.label)}</option>`).join('');
+$('model').value = MODEL.model ?? '';
+$('model').onchange = (e) => { Q.set('model', e.target.value); location.search = Q.toString(); };
+let started = false;
+const go = (file) => { if (started) return; started = true; bootError = null; $('fwfile').disabled = true; $('fwcache').disabled = true; $('fwhelp').open = false; startOpts(false);
+  const boot = () => { PP.boot(file, ARGS); init(); };
+  if (patchRead) patchRead.then(boot); else boot(); };
+$('screen').classList.add('show-ovl');
+if (MODEL.error) {
+  $('fwfile').disabled = $('fwclear').disabled = true;
+  fwStatus(MODEL.error);
+  $('ovl').textContent = `${MODEL.error}\npick a model above`;
+} else {
+  document.title = `OM-Emu (browser) · ${MODEL.name} (${MODEL.model})`;
+  $('sub').textContent = `firmware ${MODEL.bin}, emulated in this browser (emu in a Web Worker)`;
+  $('s-model').textContent = MODEL.model;
+  fwStatus(`Choose or drop the camera's firmware file (${MODEL.bin}). It is read here; nothing is uploaded.`);
+  // where the .BIN comes from: its name and the command that downloads it from the vendor's updater API (the page
+  // cannot: no CORS, src/fw/updater.mjs); a file dropped on the page starts as the file input does
+  $('fwname').textContent = MODEL.bin;
+  $('fwbin').textContent = MODEL.bin;
+  $('fwnode').textContent = `node emu/bin/fetch-fw.mjs --model ${MODEL.model}`;
+  $('fwcmd').textContent = fetchCommand(MODEL.model);
+  $('fwcopy').onclick = () => navigator.clipboard.writeText($('fwcmd').textContent).then(() => { $('fwcopy').textContent = 'Copied'; }, () => { $('fwcopy').textContent = 'Select the command to copy it'; });
+  const files = (e) => !!e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  addEventListener('dragover', (e) => { if (!files(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = started ? 'none' : 'copy'; document.body.classList.toggle('dropping', !started); });
+  addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
+  addEventListener('drop', (e) => { if (!files(e)) return; e.preventDefault(); document.body.classList.remove('dropping'); if (e.dataTransfer.files[0]) go(e.dataTransfer.files[0]); });
+  PP.start();
+  PP.worker.postMessage({ type: 'cache-info' });
+  $('fwfile').addEventListener('change', (e) => { if (e.target.files[0]) go(e.target.files[0]); });
+  $('fwcache').onclick = () => go(null);
+  $('fwclear').onclick = () => PP.worker.postMessage({ type: 'clear-cache' });
+  $('ovl').textContent = 'choose or drop the firmware .BIN (or start from the cache)';
+  if (Q.get('cache') === '1') go(null);
+}
+window.__playPage = { get drawn() { return drawn; }, get status() { return ui.getStatus(); }, canvas: () => ui.g.getImageData(0, 0, ui.cv.width, ui.cv.height).data,
+  canvasSha16: () => { const d = ui.g.getImageData(0, 0, ui.cv.width, ui.cv.height).data; return PagePlayer.sha16(new Uint8Array(d.buffer, d.byteOffset, d.length)); } };
+
+async function init() {
+  await PP.waitFor(() => PP.status || PP.bootFailed, 600000);
+  if (!PP.status) return;              // the boot failed (the file input is offered again) or never answered
+  try {
+    await ui.start();
+  } catch (e) { $('ovl').textContent = 'the Worker did not answer: ' + e.message; $('screen').classList.add('show-ovl'); }
+}
+</script>
+</body>
+</html>

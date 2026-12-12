@@ -1,0 +1,237 @@
+// The browser player's Worker (a module Worker): the same session code as node, the Player paced against the host
+// clock, and the play API over postMessage. The protocol (shared with the node host's server, which hosts this code in a
+// worker thread):
+//   page -> worker  {type: 'boot', file?, args?}            the .BIN as a File (never uploaded), or the OPFS cache;
+//                                                            args: the page's options (playerArgs), and the env
+//                                                            options lens: 'stand-in' (S-LENS; the native lens is the
+//                                                            default), nvram: true (S-NVRAM in OPFS; the page sends it
+//                                                            unless its query has nvram=0) and card_size:
+//                                                            GiB (a new card's capacity, in memory for the Worker's
+//                                                            life; above 32 an SDXC card), and patch: {name, text} (a
+//                                                            patch file, src/fw/patch.mjs, applied to the stock blocks
+//                                                            after their check and the cache; a refusal fails the boot,
+//                                                            as {name, error} does: the page could not read the file)
+//                   {type: 'clear-nvram'}                    forget S-NVRAM's kept documents, the stock build's and
+//                                                            every patched build's (progress nvram-cleared, dirs: the
+//                                                            OPFS directories removed)
+//                   {type: 'req', id, method, path, body, t_page}   an API request (src/lab/playapi.mjs); t_page: the
+//                                                            page's send time in seconds (timeOrigin + now), the t_wall
+//                                                            of an input it submits
+//                   {type: 'frame-ack', seq}                 the page drew frame seq: the next one may be sent
+//                   {type: 'clear-cache'}, {type: 'quit'}   quit: the loop stops after its tick, as a signal stops
+//                                                            bin/play.mjs (/api/quit is a queued control instead: 3d)
+//                   {type: 'gate', job, file?}               bin/webgate.mjs only: run web/runner.mjs (no Player)
+//   worker -> page  {type: 'progress', stage, ...}, {type: 'error', message, stack}  (stage nvram-error: a kept
+//                                                            settings write failed, or this browser keeps none, the
+//                                                            session runs on; stage cache: manifest, and opfs, why
+//                                                            this browser has no OPFS or null; stage firmware:
+//                                                            cache_error, why the blocks were not cached, or null)
+//                   {type: 'status', doc}                    every published status (status_doc)
+//                   {type: 'frame', seq, device, lab_ns, sha16, w, h, rgba, rgba_sha16}   the newest frame, its RGBA
+//                                                            buffer transferred; one in flight until acknowledged
+//                   {type: 'audio', events}                  the sound the Player published after a tick
+//                                                            (src/lab/audio.mjs: seq, t_lab_ns, rate, channels,
+//                                                            frames, source, samples), the samples copied
+//                   {type: 'log', entries}                   the session-log entries as the Player flushes them
+//                   {type: 'res', id, status, headers, body}  the answer to a req
+//                   {type: 'boot-failed', message}           the boot ended before the Player started (the wrong
+//                                                            file, an empty or damaged cache): boot may be sent again
+//                   {type: 'stopped'}                        the loop ended (the session closed, the log written)
+// Inputs that arrive during a tick wait in the event loop, as they wait in the node host's queue; every outbound event
+// is posted from inside the tick, and a busy Worker's postMessage is delivered at once, so the page sees status and
+// frames while a long input runs (the page answers the status, frame and audio long polls from what was pushed).
+import { labFirmware, labNand } from '../src/fw/labfw.mjs';
+import { extractSource, decodeExtract } from '../src/fw/nand.mjs';
+import { expandImage, expandBlobs } from '../src/fw/expand.mjs';
+import { MODEL_INFO } from '../src/fw/model.mjs';
+import { createHash } from '../src/util/sha256.mjs';
+import { PatchRefused, readPatchText, applyPatches, patchLayout } from '../src/fw/patch.mjs';
+import { Player } from '../src/lab/player.mjs';
+import { Tables } from '../src/lab/play.mjs';
+import { PlayApi } from '../src/lab/playapi.mjs';
+import { playerArgs } from './args.mjs';
+import { Driver } from './driver.mjs';
+import { rgbaOf } from './frame.mjs';
+import * as OPFS from './opfs.mjs';
+import { runScenario, playWorkload } from './runner.mjs';
+import { blobs } from '../src/lab/resources.mjs';
+import { CARD_VIEW, jpegRgba } from './cardfiles.mjs';
+import { browserNvram } from './nvram.mjs';
+import { nvramUnsupported } from '../src/lab/menu.mjs';
+import { memoryCard, cardSectors, cardGiB } from '../src/lab/sdcard.mjs';
+
+const wallClock = () => (performance.timeOrigin + performance.now()) / 1000;
+const post = (m, transfer = []) => postMessage(m, transfer);
+let player = null, api = null, driver = null, frameOut = null, framePending = false, booting = false;
+
+// The two blocks and the NAND extract: from the File (walk, descramble, verify every checksum, check the main code
+// block is the model's, cut the resource block to its prefix, check it; the extract of the NAND blocks the play
+// bring-up's resource tables are read from, src/fw/labfw.mjs labNand, checked against the model's digest; cache all
+// three) or from the OPFS cache (verified against its manifest, which must name the model's digests). T: timings in ms.
+// A browser that cannot keep the cache (web/opfs.mjs: no OPFS, or one that refuses) runs from the File alone: manifest
+// null and cache_error its reason, which the page shows.
+async function firmware(file, { cache = true } = {}) {
+  const T = {};
+  let t = performance.now();
+  const lap = (k) => { const n = performance.now(); T[k] = Math.round(n - t); t = n; };
+  if (file) {
+    const read = async (off, len) => new Uint8Array(await file.slice(off, off + len).arrayBuffer());
+    post({ type: 'progress', stage: 'unpack', name: file.name, size: file.size });
+    const fw = await labFirmware(read, file.size, createHash, { onBlock: (flags, ms) => post({ type: 'progress', stage: 'block', flags, ms: Math.round(ms) }) });
+    lap('unpack');
+    const nand = await labNand(read, fw.blocks, createHash, fw.res_load);
+    lap('nand');
+    let manifest = null, cacheError = null;
+    if (cache) {
+      try {
+        manifest = await OPFS.store(fw.rom, fw.res, { bin: { name: file.name, size: file.size, lastModified: file.lastModified }, res_full: fw.res_full }, createHash,
+          { rom: fw.rom_sha256, res: fw.res_sha256, nand: nand?.sha256 }, nand?.bytes ?? null);
+      } catch (e) { cacheError = `${e?.name && e.name !== 'Error' ? e.name + ': ' : ''}${e?.message ?? e}`; }
+      lap('opfs_write');
+    }
+    return { rom: fw.rom, res: fw.res, nand: nand?.bytes ?? null, from: 'file', manifest, cacheError, T };
+  }
+  const c = await OPFS.load(createHash);
+  lap('opfs_read');
+  if (!c) throw new Error(`no firmware: choose the camera's .BIN file (${MODEL_INFO.bin}); it is read here and never uploaded`);
+  return { rom: c.rom, res: c.res, nand: c.nand, from: 'cache', manifest: c.manifest, T };
+}
+
+function sendFrame() {
+  const f = frameOut;
+  if (!f || framePending) return;
+  frameOut = null;
+  framePending = true;
+  const t0 = performance.now();
+  const rgba = rgbaOf(f.w, f.h, f.raw);
+  const conv_ms = performance.now() - t0;
+  post({ type: 'frame', ...f.meta, w: f.w, h: f.h, rgba, rgba_sha16: createHash('sha256').update(rgba).digest('hex').slice(0, 16), conv_ms, t_post: wallClock() }, [rgba.buffer]);
+}
+
+async function boot(msg) {
+  if (booting || player) throw new Error(`boot: the Player is already ${player ? 'running (a restart is a new Worker)' : 'starting'}`);
+  booting = true;
+  let a;
+  try {
+    const fw = await firmware(msg.file ?? null, { cache: msg.cache !== false });
+    post({ type: 'progress', stage: 'firmware', from: fw.from, rom: fw.rom.length, res: fw.res.length, nand: fw.nand?.length ?? 0, manifest: fw.manifest, cache_error: fw.cacheError ?? null, T: fw.T });
+    // a patch overlay (the page's Patch start option): on the verified stock blocks, after the cache took them
+    let patch = null, patchRanges = null;
+    if (msg.args?.patch) {
+      const p = msg.args.patch;      // a file the page could not read is refused, as checks/lib/env.mjs readPatchFiles does
+      if (typeof p.text !== 'string') throw new PatchRefused(`${p.name}: cannot read it (${p.error ?? 'no text'})`);
+      const r = applyPatches({ main: fw.rom, resource: fw.res }, readPatchText(p.text, p.name), { layout: patchLayout(MODEL_INFO), createHash, expand: expandBlobs });
+      fw.rom = r.blocks.image ?? r.blocks.main; fw.res = r.blocks.resource; patch = r.summary; patchRanges = r.changed;
+    }
+    // The cache holds the verified original block; the player and its tables need the runtime image (a patch to the
+    // run-time image, a mods.json pack's, gave it already: only the preload rows are left).
+    fw.rom = expandImage(fw.rom, { expanded: !!patch?.blocks.some((b) => b.block === 'image') });
+    a = playerArgs(msg.args);
+    // the options the lab takes in its env (the page's lens=stand-in, kept settings unless nvram=0, and card_size=GiB):
+    // the lens stood in by
+    // S-LENS in place of the native lens, the default (src/lab/play.mjs lens_option), the camera's state kept in this
+    // browser (S-NVRAM, web/nvram.mjs), a card of that capacity in the slot (src/lab/sdcard.mjs; opened here, so that a
+    // size the card does not take fails the boot with its reason)
+    const lens = msg.args?.lens === 'stand-in' ? 'stand-in' : 'native';
+    const cardSize = msg.args?.card_size ? cardGiB(msg.args.card_size) : null;
+    const card = cardSize !== null ? memoryCard({ sectors: cardSectors(cardSize) }) : null;
+    card?.open();
+    // (a browser without OPFS, or a body whose S-NVRAM sites the lab does not place, keeps no settings: the session
+    // runs without S-NVRAM and the page says why). Patched firmware keeps its own document, keyed by its main block's
+    // sha256 (the stock one for a patch to the resource block alone), as bin/play.mjs keys its default file
+    const noKeep = msg.args?.nvram ? nvramUnsupported() ?? OPFS.unsupported() : null;
+    if (noKeep) post({ type: 'progress', stage: 'nvram-error', message: `the settings are not kept: ${noKeep}` });
+    const build = patch ? patch.blocks.find((b) => b.block === 'main' || b.block === 'image')?.sha256 ?? MODEL_INFO.rom_sha256 : null, nvDir = OPFS.nvramDir(build);
+    const nvram = msg.args?.nvram && !noKeep ? browserNvram(await OPFS.loadNvram(nvDir), (text) => OPFS.storeNvram(text, nvDir),
+      (e) => post({ type: 'progress', stage: 'nvram-error', message: String(e?.message ?? e) }), `this browser (OPFS ${nvDir}${build ? ', the patched build\'s own' : ''})`) : null;
+    const env = {
+      rom: fw.rom, resBlock: fw.res, createHash, wallClock, asyncHost: true, refuseUnported: true,
+      // the NAND the bring-up's resource tables are read from (src/lab/resnand.mjs): the extract, a read beyond it
+      // refused
+      ...(fw.nand ? { nand: extractSource(decodeExtract(fw.nand)) } : {}),
+      cardView: CARD_VIEW,                // the Card panel's reads of the card's files (web/cardfiles.mjs)
+      lens, ...(nvram ? { nvram } : {}),
+      ...(card ? { card } : {}),
+      ...(patch ? { patch, patchRanges } : {}),     // and the bytes it changed (src/lab/patchaudit.mjs)
+      onStatus: (doc) => { post({ type: 'status', doc }); api?.notify(); },
+      onFrame: (w, h, raw, meta) => {
+        api.onFrame(w, h, raw, meta);
+        frameOut = { w, h, raw: api.raw.raw, meta };
+        sendFrame();
+        api.notify();
+      },
+      // the session's sound (src/lab/audio.mjs): with it the lab emits sound for this page (S-SHUTTERSND); posted
+      // without a transfer, since the stand-in's clicks are shared arrays
+      onAudio: (events) => { post({ type: 'audio', events }); api?.notify(); },
+      logSink: (name, text) => { if (name === 'session.jsonl') post({ type: 'log', entries: text.split('\n').filter(Boolean).map((l) => JSON.parse(l)) }); },
+    };
+    player = new Player(a, env);
+    api = new PlayApi(player, { tables: Tables.of(fw.rom), frameRgba: (w, h, raw) => rgbaOf(w, h, raw), onSubmit: () => driver?.kick(),
+      cardImage: jpegRgba, session: { host: 'browser', lens, nvram: nvram ? nvram.file : null, card: null, card_size: cardSize, cpu2: a.cpu2, camapp: a.camapp, play_native: a.play_native, ...(patch ? { patch } : {}) } });
+    driver = new Driver(player);
+  } catch (err) {                       // nothing started: the page may boot again (another file, the cache)
+    player = api = driver = null;
+    post({ type: 'boot-failed', message: String(err?.message ?? err) });
+    throw err;
+  } finally { booting = false; }
+  post({ type: 'progress', stage: 'session', args: a });
+  try {
+    await driver.run();
+  } finally {
+    // as main()'s finally does: stop (every ?sync=1 waiter answers, with result null when its input never ran, also
+    // after a loop that ended on a bug) and the status says 'stopped'
+    player.set_stop();
+    player.notify();                    // main()'s cv.notify_all()
+    player.phase = 'stopped';
+    player.status_seq += 1;
+    player.status_doc = { ...player.status_doc, phase: 'stopped', seq: player.status_seq };
+    post({ type: 'status', doc: player.status_doc });
+    api.notify();
+    post({ type: 'stopped' });
+  }
+}
+
+async function request(msg) {
+  const pl = player;
+  if (!pl) { post({ type: 'res', id: msg.id, status: 503, headers: [], body: new TextEncoder().encode(JSON.stringify({ error: 'no session yet' })) }); return; }
+  // the input's t_wall is the page's send time: the Player reads its wall clock in submit
+  const wall = pl.wall;
+  if (typeof msg.t_page === 'number') pl.wall = () => msg.t_page;
+  let res;
+  try { res = api.handle({ method: msg.method, path: msg.path, headers: msg.headers ?? {}, body: msg.body }); } finally { pl.wall = wall; }
+  api.notify();
+  driver.kick();
+  res = await res;
+  post({ type: 'res', id: msg.id, status: res.status, headers: res.headers, body: res.body }, [res.body.buffer]);
+}
+
+async function gate(msg) {
+  const fw = await firmware(msg.file ?? null, { cache: msg.cache !== false });
+  const job = msg.job, t0 = performance.now();
+  let slices = 0;
+  const env = { rom: expandImage(fw.rom), resBlock: fw.res, ...(fw.nand ? { nand: extractSource(decodeExtract(fw.nand)) } : {}), createHash, ...(job.slice ? { slice: job.slice, onSlice: () => { slices++; } } : {}) };
+  let out;
+  if (job.name === 'play-perf-workload') out = playWorkload(env);
+  else if (job.name === 'lz4') {                  // the LZ4 decode of the two resource blobs (resources.blobs), timed
+    const t = performance.now(), b = blobs(fw.res);
+    out = { ms: Math.round(performance.now() - t), sizes: b.map(([, d]) => d.length) };
+  } else out = runScenario(job.name, env, job.calls ?? null);
+  post({ type: 'gate-result', from: fw.from, T: fw.T, slices, ms: Math.round(performance.now() - t0), out,
+    rom_sha16: createHash('sha256').update(fw.rom).digest('hex').slice(0, 16), res_len: fw.res.length });
+}
+
+onmessage = (e) => {
+  const msg = e.data;
+  const fail = (err) => post({ type: 'error', message: String(err?.message ?? err), stack: String(err?.stack ?? '') });
+  try {
+    if (msg.type === 'boot') boot(msg).catch(fail);
+    else if (msg.type === 'req') request(msg).catch((err) => { post({ type: 'res', id: msg.id, status: 500, headers: [['Content-Type', 'application/json']], body: JSON.stringify({ error: String(err?.message ?? err) }) }); fail(err); });
+    else if (msg.type === 'frame-ack') { if (msg.seq !== undefined) framePending = false; sendFrame(); }
+    else if (msg.type === 'gate') gate(msg).catch(fail);
+    else if (msg.type === 'clear-cache') OPFS.clear().then(() => post({ type: 'progress', stage: 'cache-cleared' }), fail);
+    else if (msg.type === 'cache-info') OPFS.info().then((m) => post({ type: 'progress', stage: 'cache', manifest: m, opfs: OPFS.unsupported() }), fail);
+    else if (msg.type === 'clear-nvram') OPFS.clearNvram().then((dirs) => post({ type: 'progress', stage: 'nvram-cleared', dirs }), fail);
+    else if (msg.type === 'quit') { if (player) { player.set_stop(); driver.kick(); } }
+    else fail(new Error(`worker: message type ${msg.type}`));
+  } catch (err) { fail(err); }
+};

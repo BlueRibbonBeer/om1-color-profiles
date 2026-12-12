@@ -1,0 +1,444 @@
+// The mode dial's Movie on E143's default path (control camapp 3 with S-TAKEPIC) and the audio port's RX
+// (src/dev/audio.mjs, A-AUDIO-2; docs/hle-gaps/4.1.md 4.1.26):
+//   movieDialSession  (E143, play sessions) the default turns the dial from P to Movie and back: no stop; at Movie
+//                  MODE_EXPOSE reads 76 and AUD_MAIN's RX runs on the port: one start, 48 kHz 16-bit stereo, about one
+//                  768-byte slot per 4 ms of lab time recorded as silence, no overrun and no late interrupt; the audio
+//                  watchdog logs nothing (0x06106002, 0x06106005); the status lists A-AUDIO-2; the movie screen (two
+//                  frames over 600 ms: its ISO item blinks) is camapp 1's but for the pixels the two already differ in
+//                  at P (the histogram's, A-VSCHIST-3); back at P MODE_EXPOSE reads 3, RX has stopped (RX run cleared
+//                  once, nothing recording) and records nothing more. The control (control camapp 1): the same dial
+//                  positions with no RX start
+//   movieDialControl  (E143) the default with the port's RX interrupt withheld (as the 4.1.25 probe that kept the RX
+//                  words as storage): RX records two slots and overruns, and the audio watchdog logs 0x06106002 and
+//                  0x06106005 and resets the camera through the SCPU window's +0xdc (0x500027aa, which the window's
+//                  model refuses: the stop that probe saw)
+//   movieRecSession  (E143) REC at the dial's Movie on --take stand-in (the default; named for the flip of
+//                  docs/hle-gaps/4.1.md 4.1.32, whose native route test_take_native.mjs recSession checks; 4.3.md 4.3.44,
+//                  4.3.45): the press
+//                  reaches the shooting sequence as MovieOn (829, phase 101), which enters MOV_READY (113); the movie
+//                  recorder's prepare sends TAKE_EXEC its synchronous command 2 (api_movie API 0x50017), which S-MODACK
+//                  answers E_OK and S-TAKERDY follows with TAKE's take-ready event 0x04080032 to queue 6, as TAKE_MAIN
+//                  does natively (movieRecProbe); the sequence takes 794 and RecReady (344) in 113, the recorder starts
+//                  (api_movie's start: TAKE_FUNC 30, S-MODACK's reply), 340 in MOV_READY_FINISH (114) and the sequence
+//                  records (MOV_RECORDING, 115), the GUI's REC mark up and its time not counting (nothing reports the
+//                  recording's progress); the movie standby's key handler runs RECORDING_MOVIE (function 27) natively,
+//                  no S-RELSEQ callbacks for it (docs/hle-gaps/4.1.md 4.1.27). A second REC stops it: 1097 in 115,
+//                  api_movie's stop (TAKE_FUNC 31, S-MODACK's reply), 341 in 117, back to STANDBY (101) and the
+//                  take-ready's stop (TAKE_EXEC's synchronous command 7), the movie standby screen again. No file on
+//                  the card. Then eight recordings stopped at the eight 0.5 ms phases of AUD_MAIN's 4 ms RX slot, each
+//                  stop with no RX overrun and back in STANDBY (H-TASKPSW: the stop's tasks take their interrupts, 4.1.27).
+//                  Back at P a full shot takes its picture. The stand-ins: S-MODACK, S-TAKERDY, A-AUDIO-2,
+//                  no S-RELSEQ. The controls: the mutant no-taskpsw (on the default; the lab task's calls and the idle point's dispatch
+//                  with PSW 0: a stop of the sweep overruns RX and the audio watchdog's reset stops the session through
+//                  the SCPU window's +0xdc), the mutant takerdy-no-prepare (--take stand-in; S-MODACK's E_OK alone, 4.3.44's state:
+//                  no 344, the sequence left in 113, no picture at P), and control camapp 1 (S-RELSEQ's recording,
+//                  RECORDING_MOVIE at the first press, its recording time off S-CARD's movie time, no file on the card
+//                  either, and a picture at P after it)
+//   movieRecProbe  (E143, --take probe with control camapp 3 and --cpu2 native: TAKE_MAIN natively, H-TAKEMAIN) the
+//                  firmware's own answer to the prepare: the application's synchronous TAKE_EXEC command 2 goes to
+//                  TAKE_MAIN, which takes it in Idle with the handler 0x503a1187 (Idle's command 0's body), replies
+//                  status 0 to the send's own queue and then posts its event 0x04080032 to queue 6; the sequence
+//                  takes 794 and 344 in 113, the recorder starts, TAKE_FUNC takes command 30 natively and asks
+//                  TAKE_FOCUS 0xa03 and TAKE_EXPOSE 0xc00, which asks EXP_MOVIE 1294 and 1289; EXP_MOVIE waits for the
+//                  camera's frames, so TAKE_FUNC 30 does not reply and the sequence stays in 114
+//   moviePowerSession (E143, --take native and --take stand-in) the power lever's off at the dial's Movie, in the movie
+//                  standby (before REC, and after a recording's start and stop) and during a recording: the application's
+//                  shutDown and startShutDown followed to the power-off's last write, TRA 692 (the movie standby's end)
+//                  answered 0, no error log 0x0e001f04; after a recording (and in the standby on --take stand-in) the
+//                  shutDown comes in lab time after the lever's step (692's UI_OUT close of the audio input waits for
+//                  AUD_MAIN's RX stop at the port's next slot, H-POWER's wait);
+//                  on the native route TAKE_EXPOSE's state byte is 1 in the standby and 7 while recording, and the
+//                  power-off's 0xc01, 0x501 and off reach it natively (docs/hle-gaps/4.1.md 4.1.32's 2026-12-04 note).
+//                  The controls: the mutant takeae-500 (TAKE_EXPOSE's 0x500 and 0x501 answered at its queue, 4.1.28's
+//                  form: the byte left at 3, the power-off during a recording stops on 0x0e001f04) and the mutant
+//                  no-shutdown-wait (the lever's step alone: no shutDown after a recording)
+//   node emu/test/test_moviedial.mjs [session|control|rec|power|probe]
+import { fileURLToPath } from 'node:url';
+
+const MODE_EXPOSE = 24, WD_MISSED = 0x06106002, WD_RESET = 0x06106005;
+// E143's addresses (disassembly notation) for movieRecSession: the shooting sequence's dispatch after its phase read
+// (CmpShc_ShootingSequenceBase 0x50c5b2d4: d3 the phase, the halfword at sp+16 the event id), the recorder's start
+// (CapMov_MovieRecorderSLR 0x50bf1aad, which calls api_movie's start through 0x50bf1874), api_movie's start and stop
+// (0x503f1a00 / 0x503f1af9: TAKE_FUNC commands 30 / 31). The application's function direct is S-RELSEQ's observer's
+// (an observer here would replace it): its ids come from the camapp log's 'func' lines
+const SEQ_PHASE_EVENT = 0x50c5b313, REC_START = 0x50bf1aad, MOVIE_START = 0x503f1a00, MOVIE_STOP = 0x503f1af9;
+const MOVIE_ON = 829, MOVIE_OFF = 900, REC_READY = 344, PHASE_STILL = 101, PHASE_MOV_READY = 113;
+// the sequence's events after RecReady on the default (X: 340 follows S-MODACK's reply to TAKE_FUNC 30, 341 its reply to
+// 31, 1097 the second REC in 115) and its movie phases (MOV_READY_FINISH, MOV_RECORDING, the stop's 117); TAKE_MAIN's
+// Idle handler of TAKE_EXEC command 2 (its state table 0x605bfbc8 run time, Idle's row +12) and TAKE's take-ready event
+const TAKE_READY_FINISH = 794, REC_STARTED = 340, REC_STOPPED = 341, REC_STOP = 1097;
+const PHASE_MOV_FINISH = 114, PHASE_MOV_RECORDING = 115, PHASE_MOV_STOP = 117, IDLE_PREPARE = 0x503a1187, TAKE_READY_EVENT = 0x04080032;
+
+async function open(camapp, patch = null, extra = {}) {
+  const { loadImage, loadBlock, loadNand, createHash } = await import('../checks/lib/env.mjs');
+  const { Player } = await import('../src/lab/player.mjs');
+  const { PLAYER_PARSER } = await import('../scenarios/session_replay.mjs');
+  const env = { rom: loadImage(), resBlock: loadBlock(), nand: loadNand(), createHash, wallClock: () => performance.now() / 1000, ...(extra.take === 'probe' ? { scpu: 'off' } : {}) };
+  const pl = new Player({ ...PLAYER_PARSER, no_browser: true, idle: 'off', a15: 'on', out: '<out>', no_wait_on_error: true, ...(camapp ? { camapp } : {}), ...extra }, env);
+  if (extra.take === 'probe') { pl.camapp_components = true; pl.camapp_native_tra = true; }
+  pl.open_session();
+  const s = pl.session, lab = s.lab, port = lab.sim.m.devices.audio;
+  if (patch) patch(port);
+  const idle = (ms) => { const to = lab.lab_time() + ms * 1e6; while (lab.lab_time() < to) s.idle_slice(Math.min(to, lab.lab_time() + 50e6)); };
+  const names = s.status().mode_dial_positions.map((p) => p.name);
+  const dial = (name) => { s.switch_input('mode_dial', names.indexOf(name)); s.camapp.pump(); };
+  const frame = () => Uint32Array.from(s.frame()[2]);
+  // the distinct frames over 600 ms (an item blinking at Movie shows two)
+  const frames = () => { const seen = new Map(); for (let i = 0; i < 6; i++) { const f = frame(); seen.set(Buffer.from(f.buffer).toString('base64'), f); idle(100); } return [...seen.values()]; };
+  const wd = () => lab.kernel.errors.map(([c]) => c >>> 0).filter((c) => c === WD_MISSED || c === WD_RESET);
+  return { pl, s, lab, port, idle, dial, frame, frames, wd };
+}
+
+const differing = (a, b) => { const d = []; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d.push(i); return d; };
+const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+export async function movieDialSession() {
+  const bad = [];
+  let checks = 0;
+  const ok = (cond, what) => { checks++; if (!cond) bad.push(what); };
+  const seen = {};
+  for (const camapp of [null, '1']) {
+    const tag = camapp ? 'control camapp 1' : 'the default';
+    let x = null;
+    try {
+      x = await open(camapp);
+      const { s, lab, port, idle, dial, frame, frames, wd } = x;
+      idle(1000);
+      const p0 = frame();
+      ok(lab.get(MODE_EXPOSE) === 3, `${tag}: the session starts at P (MODE_EXPOSE ${lab.get(MODE_EXPOSE)})`);
+      const t0 = lab.lab_time();
+      dial('MOVIE'); idle(5000);
+      const rx = port.status().rx, ms = (lab.lab_time() - t0) / 1e6;
+      const movie = frames();
+      ok(lab.get(MODE_EXPOSE) === 76 && s.status().gui === '0x0108', `${tag}: at Movie MODE_EXPOSE ${lab.get(MODE_EXPOSE)} (want 76), GUI ${s.status().gui}`);
+      ok(movie.length === 2 && movie.every((f) => differing(p0, f).length > 1000), `${tag}: the movie screen is not P's, its ISO item blinking (${movie.length} distinct frames)`);
+      if (!camapp) {
+        ok(rx.starts === 1 && rx.running && rx.recording !== null && rx.format === 's16 stereo 48 kHz' && rx.overruns === 0 && rx.late === 0 && rx.slots > (ms - 1000) / 4 && rx.slots <= ms / 4 + 1,
+          `${tag}: AUD_MAIN's RX runs, one 768-byte slot per 4 ms of lab time, no overrun (${ms} ms): ${JSON.stringify(rx)}`);
+        ok(rx.bytes === rx.slots * 768, `${tag}: each RX slot 768 bytes written as silence: ${rx.bytes} bytes`);
+        ok(wd().length === 0, `${tag}: the audio watchdog logs nothing: ${wd().map((c) => c.toString(16))}`);
+        ok(x.pl.stand_ins_in_use().includes('A-AUDIO-2'), 'the status lists A-AUDIO-2');
+      } else {
+        ok(rx === undefined && port.rxStats.starts === 0 && !x.pl.stand_ins_in_use().includes('A-AUDIO-2'), `${tag}: the dial's Movie starts no RX: ${JSON.stringify(rx)}`);
+      }
+      seen[tag] = { p0, movie };
+      dial('P'); idle(2000);
+      const back = port.status().rx;
+      idle(1000);
+      const after = port.status().rx;
+      ok(lab.get(MODE_EXPOSE) === 3, `${tag}: back at P MODE_EXPOSE ${lab.get(MODE_EXPOSE)}`);
+      if (!camapp) ok(!back.running && back.recording === null && back.stops === 1 && after.slots === back.slots, `${tag}: back at P RX has stopped and records nothing more: ${JSON.stringify(back)} then ${after.slots} slots`);
+      ok(x.pl.phase === 'running', `${tag}: the session runs on: ${x.pl.phase}`);
+    } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+    x?.pl.close_session();
+  }
+  const d = seen['the default'], c = seen['control camapp 1'];
+  if (d && c) {
+    const atP = differing(d.p0, c.p0);
+    const matched = d.movie.map((f) => c.movie.findIndex((g) => same(differing(f, g), atP)));
+    ok(atP.length > 0 && matched.length === 2 && matched.every((k) => k >= 0) && matched[0] !== matched[1],
+      `each of the default's movie frames is one of camapp 1's but for the ${atP.length} pixels the two differ in at P: ${matched}`);
+  }
+  return { checks, bad };
+}
+
+export async function movieDialControl() {
+  const bad = [];
+  let checks = 0;
+  const ok = (cond, what) => { checks++; if (!cond) bad.push(what); };
+  const tag = 'the port\'s RX interrupt withheld';
+  let x = null;
+  try {
+    x = await open(null, (port) => { port.pending = () => (port.txStatus & port.reg[0x50 >> 2]) !== 0; });
+    const { port, idle, dial, wd } = x;
+    idle(1000);
+    dial('MOVIE');
+    let stop = null;
+    try { idle(5000); } catch (e) { stop = e.message; }
+    const rx = port.status().rx, w = wd();
+    ok(rx.slots === 2 && rx.overruns === 1, `${tag}: RX records its two armed slots and overruns: ${JSON.stringify(rx)}`);
+    ok(w.length === 2 && w[0] === WD_MISSED && w[1] === WD_RESET, `${tag}: the audio watchdog logs 0x06106002 then 0x06106005: ${w.map((c) => c.toString(16))}`);
+    ok(stop !== null && /disasm 0x500027aa/.test(stop) && /scpu UNKNOWN read 0x98e000dc/.test(stop),
+      `${tag}: the session stops at the watchdog's reset, the SCPU window's +0xdc read: ${stop?.split('\n').filter((l) => /stopped|scpu UNKNOWN/.test(l)).join(' | ').slice(0, 300)}`);
+  } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+  x?.pl.close_session();
+  return { checks, bad };
+}
+
+export async function movieRecSession() {
+  const bad = [];
+  let checks = 0;
+  const ok = (cond, what) => { checks++; if (!cond) bad.push(what); };
+  const { openVolume } = await import('../refs/volume.mjs');
+  // (S-MODACK's and S-TAKERDY's answers are --take stand-in's, named so that they stay pinned when the default
+  // becomes the native TAKE route, docs/hle-gaps/4.1.md 4.1.32, whose REC at Movie test_take_native.mjs recSession checks)
+  for (const [tag, camapp, extra] of [['--take stand-in', null, { take: 'stand-in' }], ['the mutant no-taskpsw', null, { x_mutant: 'no-taskpsw' }],
+    ['--take stand-in, the mutant takerdy-no-prepare', null, { take: 'stand-in', x_mutant: 'takerdy-no-prepare' }], ['control camapp 1', '1', {}]]) {
+    const mutant = extra.x_mutant === 'takerdy-no-prepare', nopsw = extra.x_mutant === 'no-taskpsw';
+    let x = null;
+    try {
+      x = await open(camapp, null, extra);
+      const { s, lab, idle, dial, frames, port, wd } = x, ca = s.camapp;
+      const seq = [], hits = { start: 0, mstart: 0, mstop: 0 }, log = [];
+      let last = null;
+      lab.observe(SEQ_PHASE_EVENT, (l, r) => { last = r.d3 >>> 0; seq.push([last, lab.sim.u32((r.sp >>> 0) + 16) & 0xFFFF]); }, 'test: the sequence\'s phase and event');
+      lab.observe(REC_START, () => { hits.start += 1; }, 'test: the recorder\'s start');
+      lab.observe(MOVIE_START, () => { hits.mstart += 1; }, 'test: api_movie\'s start');
+      lab.observe(MOVIE_STOP, () => { hits.mstop += 1; }, 'test: api_movie\'s stop');
+      const own = ca.take_log.bind(ca);
+      ca.take_log = () => { const o = own(); log.push(...o); return o; };
+      const drain = () => { log.push(...ca.log.splice(0)); return log.splice(0); };
+      const files = () => {
+        const v = openVolume((lba, n) => s.storage.card.read(lba, n)), out = [];
+        const walk = (dir, at) => { for (const e of v.list(dir)) if (e.name !== '.' && e.name !== '..') { if (e.dir) walk(e.cluster, `${at}${e.name}/`); else out.push(`${at}${e.name} ${e.size}`); } };
+        walk(undefined, '');
+        return out;
+      };
+      const rec = () => { s.key('rec', 'down'); s.camapp.pump(); idle(100); s.key('rec', 'up'); s.camapp.pump(); };
+      // the stop over AUD_MAIN's RX slot (4 ms, A-AUDIO-2): a recording started, then the second REC's key down k x
+      // 0.5 ms after an RX slot's end, k = 0..7, each followed by 500 ms; a phase whose stop overruns RX runs on to the
+      // watchdog's reset (up to 3 s) and ends the sweep
+      const sweep = () => {
+        const out = [];
+        for (let k = 0; k < 8; k++) {
+          const o = { k, err: null };
+          try {
+            rec(); idle(600);
+            const at = port.recording.end + k * 500000;
+            while (lab.lab_time() < at) s.idle_slice(at);
+            o.t = lab.lab_time();
+            rec(); idle(500);
+          } catch (e) { o.err = e.message; }
+          const rx = port.status().rx;
+          Object.assign(o, { overruns: rx.overruns, late: rx.late, running: rx.running, phase: phase(), wd: wd().length });
+          if (!o.err && rx.overruns) { try { idle(3000); } catch (e) { o.err = e.message; } o.wd = wd().length; }
+          out.push(o);
+          if (o.err || rx.overruns) break;
+        }
+        return out;
+      };
+      const show = (o) => `${o.k}: ${o.overruns} overruns, ${o.late} late, ${o.running ? 'running' : 'stopped'}, phase ${o.phase}, ${o.wd} watchdog codes${o.err ? `, ${o.err.split('\n').filter((l) => /stopped|scpu UNKNOWN|Error/.test(l)).join(' | ').slice(0, 200)}` : ''}`;
+      const frame = () => Uint32Array.from(s.frame()[2]);
+      // the pixels two frames differ in, all inside the box the lens's focal length shows in at the dial's step (gone
+      // by the stop: x 155..222, y 502..529 of the 900 x 600 frame)
+      const focal = (i) => i % 900 >= 150 && i % 900 < 230 && Math.floor(i / 900) >= 498 && Math.floor(i / 900) < 534;
+      const like = (a, b) => { for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && !focal(i)) return false; return true; };
+      const phase = () => last;
+      const events = (list) => list.filter(([, e]) => e !== 944);
+      const has = (list, p, e) => list.some(([pp, ee]) => pp === p && ee === e);
+      idle(1000);
+      dial('MOVIE'); idle(1500);
+      if (nopsw) {
+        // the control: the lab task's calls and the idle point's dispatch with PSW 0 (docs/hle-gaps/4.1.md 4.1.27's state before), the tasks
+        // they wake running with interrupts off up to the next idle point: a phase of the sweep overruns RX at the stop
+        // and the audio watchdog resets the camera through the SCPU window's +0xdc
+        const out = sweep(), last = out[out.length - 1];
+        ok(out.length < 8 && last.overruns === 1 && last.wd === 2 && /disasm 0x500027aa/.test(last.err ?? '') && /scpu UNKNOWN read 0x98e000dc/.test(last.err ?? ''),
+          `${tag}: a stop in the sweep overruns RX and the session stops at the watchdog's reset: ${out.map(show).join('; ')}`);
+        x.pl.close_session(); x = null;
+        continue;
+      }
+      drain(); seq.length = 0;
+      const before = files(), standby = frames();
+      rec(); idle(1200);
+      const f1 = frame(); idle(1000);
+      const f2 = frame(); idle(800);
+      const first = seq.splice(0), l1 = drain(), rec1 = s.status().camapp?.recording_s ?? null, p1 = phase();
+      rec(); idle(2000);
+      const second = seq.splice(0), l2 = drain(), after = files(), st = s.status().camapp, p2 = phase(), rx = x.port.status().rx;
+      const stopped = frames();
+      const funcs = [...l1, ...l2].filter(([k]) => k === 'func').map(([, d]) => Number(d.replace('function direct ', '')));
+      const sync = (list, cmd) => list.filter(([k, d]) => k === 'sync' && new RegExp(`^queue 90 cmd ${cmd} from .*disasm 0x503ec117`).test(d));
+      const acked = (list, cmd) => list.filter(([k, d]) => k === 'ack' && new RegExp(`^queue 94 \\[0x00000006 0x[0-9a-f]{8} 0x${cmd.toString(16).padStart(8, '0')} `).test(d));
+      ok(same(after, before), `${tag}: no file is written to the card: ${JSON.stringify(before)} then ${JSON.stringify(after)}`);
+      if (!camapp) {
+        const on = first.findIndex(([p, e]) => p === PHASE_STILL && e === MOVIE_ON);
+        ok(on >= 0 && first[on + 1]?.[0] === PHASE_MOV_READY, `${tag}: REC is MovieOn in phase 101, then MOV_READY (113): ${JSON.stringify(events(first).slice(0, 8))}`);
+        ok(sync(l1, 2).length === 1, `${tag}: the recorder's prepare sends TAKE_EXEC (90) its synchronous command 2 once, answered by S-MODACK: ${JSON.stringify(l1.filter(([k]) => k === 'sync'))}`);
+        // the movie standby's key handler starts RECORDING_MOVIE natively at the first REC (its key events reach the
+        // application before the components' 0x0300001b, with the tasks' interrupts taken inside them, H-TASKPSW);
+        // S-RELSEQ, retired, posts nothing for it
+        const nat = [...l1, ...l2].filter(([k, d]) => k === 'cbs' && /^RECORDING_MOVIE \(function 27\) on S-TAKEPIC's native route/.test(d)).length;
+        ok(funcs.length >= 1 && funcs.every((f) => f === 27) && l1.some(([k]) => k === 'func') && nat === funcs.length,
+          `${tag}: RECORDING_MOVIE (27) runs natively at the first REC, no S-RELSEQ callbacks for it: functions ${funcs}, ${nat} logged`);
+        ok(rec1 === null && st.recording_s === null && st.card_used_s === 0, `${tag}: no lab recording time (S-RELSEQ's): ${rec1}, ${st.recording_s}, ${st.card_used_s} s used`);
+        const used = x.pl.stand_ins_in_use();
+        if (!mutant) {
+          const ev = l1.filter(([k, d]) => k === 'takerdy' && d.startsWith(`TAKE's event 0x${TAKE_READY_EVENT.toString(16).padStart(8, '0')} -> queue 6 (the take-ready of synchronous command 2 finished)`));
+          ok(ev.length === 1, `${tag}: S-TAKERDY follows S-MODACK's E_OK with TAKE's take-ready event 0x04080032 to queue 6 once: ${JSON.stringify(l1.filter(([k]) => k === 'takerdy'))}`);
+          ok(has(first, PHASE_MOV_READY, TAKE_READY_FINISH) && has(first, PHASE_MOV_READY, REC_READY), `${tag}: the sequence takes 794 and RecReady (344) in 113: ${JSON.stringify(events(first).slice(0, 10))}`);
+          ok(hits.start === 1 && hits.mstart === 1 && acked(l1, 30).length === 1, `${tag}: the recorder starts once, api_movie's start once, TAKE_FUNC 30 answered by S-MODACK: ${JSON.stringify(hits)}, ${acked(l1, 30).length} reply`);
+          ok(has(first, PHASE_MOV_FINISH, REC_STARTED) && p1 === PHASE_MOV_RECORDING, `${tag}: 340 in MOV_READY_FINISH (114), then MOV_RECORDING (115) to the second REC: ${JSON.stringify(events(first).slice(0, 10))}, phase ${p1}`);
+          ok(standby.every((f) => !like(f, f1)) && same(f1, f2), `${tag}: the GUI's REC screen is up while recording and its time does not count (one frame 1 s apart)`);
+          ok(has(second, PHASE_MOV_RECORDING, REC_STOP) && hits.mstop === 1 && acked(l2, 31).length === 1 && has(second, PHASE_MOV_STOP, REC_STOPPED),
+            `${tag}: the second REC is 1097 in 115, api_movie's stop (TAKE_FUNC 31, S-MODACK's reply), 341 in 117: ${JSON.stringify(events(second).slice(0, 10))}, ${JSON.stringify(hits)}`);
+          ok(p2 === PHASE_STILL && second.findIndex(([p]) => p === PHASE_STILL) > second.findIndex(([p, e]) => p === PHASE_MOV_STOP && e === REC_STOPPED) && sync(l2, 7).length === 1,
+            `${tag}: back to STANDBY (101) and the take-ready's stop (TAKE_EXEC's synchronous command 7): phase ${p2}, ${JSON.stringify(l2.filter(([k]) => k === 'sync'))}`);
+          ok(stopped.every((f) => standby.some((g) => like(f, g))) && stopped.every((f) => !like(f, f1)), `${tag}: after the stop the movie standby screen again, but for the focal length shown at the dial's step (${stopped.length} frames)`);
+          ok(rx.overruns === 0 && rx.running, `${tag}: AUD_MAIN's RX runs on through the recording with no overrun: ${JSON.stringify(rx)}`);
+          ok(used.includes('S-MODACK') && used.includes('S-TAKERDY') && used.includes('A-AUDIO-2') && !used.includes('S-RELSEQ'), `${tag}: the stand-ins: S-MODACK, S-TAKERDY, A-AUDIO-2, no S-RELSEQ: ${used.join(' ')}`);
+        } else {
+          ok(first.slice(on + 1).every(([p]) => p === PHASE_MOV_READY) && p1 === PHASE_MOV_READY, `${tag}: MOV_READY (113) to the end of the press`);
+          ok([...first, ...second].every(([, e]) => e !== REC_READY) && hits.start === 0 && hits.mstart === 0 && hits.mstop === 0,
+            `${tag}: no RecReady (344), no recorder start, no api_movie start or stop: ${JSON.stringify(hits)}`);
+          ok(has(second, PHASE_MOV_READY, MOVIE_ON) && has(second, PHASE_MOV_READY, MOVIE_OFF) && p2 === PHASE_MOV_READY,
+            `${tag}: the second REC is MovieOn and MovieOff in 113, the sequence stays there: ${JSON.stringify(events(second).slice(0, 8))}`);
+          ok(used.includes('S-MODACK') && !used.includes('S-TAKERDY') && !used.includes('S-RELSEQ'), `${tag}: the stand-ins: S-MODACK, no S-TAKERDY, no S-RELSEQ: ${used.join(' ')}`);
+        }
+      } else {
+        ok(funcs[0] === 27 && funcs.every((f) => f === 27) && rec1 >= 2.5 && st.recording_s === null && st.card_used_s >= 2.5 && x.pl.stand_ins_in_use().includes('S-RELSEQ'),
+          `${tag}: S-RELSEQ's recording: functions ${funcs}, ${rec1} s recording, then ${st.recording_s}, ${st.card_used_s} s used`);
+      }
+      if (!camapp && !mutant) {
+        // the stop at every phase of the RX slot: no overrun, the sequence back in STANDBY (101), RX running on
+        const out = sweep();
+        for (let k = 0; k < 8; k++) {
+          const o = out[k];
+          ok(o && !o.err && o.overruns === 0 && o.late === 0 && o.running && o.phase === PHASE_STILL && o.wd === 0,
+            `${tag}: the stop ${k * 0.5} ms after an RX slot's end: no RX overrun, back in STANDBY: ${o ? show(o) : 'not reached'}`);
+        }
+        ok(new Set(out.map((o) => Math.round((o.t - out[0].t) / 1e5) % 40)).size === 8, `${tag}: the sweep's stops at 8 distinct phases of the 4 ms slot: ${out.map((o) => ((o.t - out[0].t) / 1e6 % 4).toFixed(2)).join(' ')}`);
+      }
+      // back at P: a full shot
+      dial('P'); idle(1500);
+      const n0 = ca.card_images();
+      s.key('s1', 'down'); s.camapp.pump(); idle(600); s.key('s2', 'down'); s.camapp.pump(); idle(700);
+      s.key('s2', 'up'); s.camapp.pump(); s.key('s1', 'up'); s.camapp.pump(); idle(2000);
+      const pics = ca.card_images() - n0;
+      if (mutant) ok(pics === 0 && phase() === PHASE_MOV_READY, `${tag}: back at P the sequence is still in MOV_READY and a full shot takes no picture: ${pics}, phase ${phase()}`);
+      else ok(pics === 1, `${tag}: back at P a full shot takes a picture: ${pics}, phase ${phase()}`);
+      ok(x.pl.phase === 'running', `${tag}: the session runs on: ${x.pl.phase}`);
+    } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+    x?.pl.close_session();
+  }
+  return { checks, bad };
+}
+
+// the power lever's off at the dial's Movie (docs/hle-gaps/4.1.md 4.1.32's 2026-12-04 note), on --take native and
+// --take stand-in: in the movie standby (before any REC, and after a recording's start and stop) and during a
+// recording. TAKE_EXPOSE's state byte and EXP's error log 0x0e001f04 (TAKE_EXPOSE's state checks); TRA 692, the movie
+// standby's end, whose UI_OUT close of the audio input waits for AUD_MAIN's RX stop at the port's next slot
+const EXPOSE_STATE = 0x62ABD78A, EXP_STATE_ERR = 0x0e001f04, TRA_MOVIE_END = 692, APP_SHUTDOWN_FROM = '0x5107f160';
+export async function moviePowerSession() {
+  const bad = [];
+  let checks = 0;
+  const ok = (cond, what) => { checks++; if (!cond) bad.push(what); };
+  for (const route of ['native', 'stand-in']) {
+    for (const when of ['standby', 'after a recording', 'recording']) {
+      const tag = `--take ${route}, the lever's off at Movie (${when})`;
+      let x = null;
+      try {
+        x = await open(null, null, { take: route });
+        const { pl, s, lab, idle, dial } = x, ca = s.camapp, take = ca.take;
+        const rec = () => { s.key('rec', 'down'); ca.pump(); idle(100); s.key('rec', 'up'); ca.pump(); };
+        idle(1000);
+        dial('MOVIE'); idle(1500);
+        if (when !== 'standby') { rec(); idle(3000); }
+        if (when === 'after a recording') { rec(); idle(2000); }
+        const state = lab.sim.read(EXPOSE_STATE, 1)[0], r0 = take?.requests.length ?? 0, t0 = ca.tra_native.length;
+        const errs = () => lab.kernel.errors.filter(([c]) => (c >>> 0) === EXP_STATE_ERR).map(([, , d]) => d?.[1]);
+        if (route === 'native') {
+          // (TAKE_EXPOSE's 0x400, 0x503 and 0x500 natively at the movie take-ready take it 1 -> 2 -> 3 -> 4, and
+          // TAKE_FUNC 30's 0xc00 4 -> 7; the stop's 0xc01 and 0x501 7 -> 4 -> 1)
+          ok(state === (when === 'recording' ? 7 : 1), `${tag}: TAKE_EXPOSE's state byte ${state} before the lever (want ${when === 'recording' ? 7 : 1})`);
+        }
+        const out = pl.power('off');
+        const tra = ca.tra_native.slice(t0).filter(([id]) => id === TRA_MOVIE_END), follow = out?.power_off?.follow ?? [];
+        ok(pl.phase === 'off' && follow.length === 2 && follow[0].fn === 'shutDown' && follow[0].from.includes(APP_SHUTDOWN_FROM) && follow[1].fn === 'startShutDown',
+          `${tag}: the application's shutDown (from ${APP_SHUTDOWN_FROM}) and startShutDown, followed to the last write: ${pl.phase} ${JSON.stringify(follow)}`);
+        ok(errs().length === 0, `${tag}: no error log 0x0e001f04 in the session (lines ${errs()})`);
+        ok(tra.length === 1 && tra[0][2] === 0, `${tag}: the application's TRA 692 answered 0: ${JSON.stringify(tra)}`);
+        // (after a recording the lever's step ends with TRA 692 waiting, X; in the standby before any REC that holds on
+        // --take stand-in, while the native route's step runs on to the shutDown)
+        if (when === 'after a recording' || (when === 'standby' && route === 'stand-in')) {
+          ok(out.power_off.shutdown_wait_ns > 0, `${tag}: the shutDown comes in lab time after the lever's step, ${(out.power_off.shutdown_wait_ns ?? 0) / 1e6} ms on (TRA 692's wait for the RX stop)`);
+        }
+        if (route === 'native' && when === 'recording') {
+          const cmds = take.requests.slice(r0).filter((q) => q.dir === 'out' && q.name === 'TAKE_EXPOSE').map((q) => `${q.task}:${q.command}:${q.answer}`);
+          ok(['TAKE_FUNC:3073:native', 'TAKE_MAIN:1281:native', 'TAKE_FUNC:1:native'].every((c) => cmds.includes(c)),
+            `${tag}: TAKE_EXPOSE takes 0xc01, TAKE_MAIN's 0x501 and the off (1) natively: ${cmds.join(' ')}`);
+        }
+        x = null;
+      } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+      if (x?.pl.session) x.pl.close_session();
+    }
+  }
+  // the controls: the mutant takeae-500 (--take native; S-TAKEAE answering TAKE_EXPOSE's 0x500 and 0x501 at its queue,
+  // 4.1.28's form) leaves the state byte at 3, and the lever's off during a recording stops on 0x0e001f04; the mutant
+  // no-shutdown-wait (--take stand-in; H-POWER takes the lever's step alone) stops after a recording with no shutDown
+  for (const [tag, extra, rec2, want] of [
+    ['the mutant takeae-500, the lever\'s off at Movie (recording)', { take: 'native', x_mutant: 'takeae-500' }, false, /firmware error log: 0x0e001f04 from .*disasm 0x50576a2a/],
+    ['the mutant no-shutdown-wait, the lever\'s off at Movie (after a recording)', { take: 'stand-in', x_mutant: 'no-shutdown-wait' }, true, /called shutDown 0 and startShutDown 0 times/]]) {
+    let x = null;
+    try {
+      x = await open(null, null, extra);
+      const { pl, s, lab, idle, dial } = x, ca = s.camapp;
+      const rec = () => { s.key('rec', 'down'); ca.pump(); idle(100); s.key('rec', 'up'); ca.pump(); };
+      idle(1000);
+      dial('MOVIE'); idle(1500);
+      rec(); idle(3000);
+      if (rec2) { rec(); idle(2000); }
+      const state = lab.sim.read(EXPOSE_STATE, 1)[0];
+      let err = null;
+      try { pl.power('off'); } catch (e) { err = e.message; }
+      ok(err !== null && want.test(err) && (rec2 || state === 3), `${tag}: the power-off stops (${rec2 ? '' : `TAKE_EXPOSE's state byte ${state}; `}${String(err).slice(0, 200)})`);
+    } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+    if (x?.pl.session) x.pl.close_session();
+  }
+  return { checks, bad };
+}
+
+export async function movieRecProbe() {
+  const bad = [];
+  let checks = 0;
+  const ok = (cond, what) => { checks++; if (!cond) bad.push(what); };
+  const tag = 'TAKE_MAIN natively (--take probe)';
+  let x = null;
+  try {
+    x = await open('1', null, { take: 'probe', cpu2: 'native' });
+    const { s, lab, idle, dial } = x, take = s.camapp.take;
+    const seq = [], log = [];
+    let last = null;
+    lab.observe(SEQ_PHASE_EVENT, (l, r) => { last = r.d3 >>> 0; seq.push([last, lab.sim.u32((r.sp >>> 0) + 16) & 0xFFFF]); }, 'test: the sequence\'s phase and event');
+    const own = s.camapp.take_log.bind(s.camapp);
+    s.camapp.take_log = () => { const o = own(); log.push(...o); return o; };
+    idle(1000);
+    dial('MOVIE'); idle(1500);
+    const r0 = take.requests.length;
+    seq.length = 0; log.length = 0;
+    s.key('rec', 'down'); s.camapp.pump(); idle(100); s.key('rec', 'up'); s.camapp.pump(); idle(3000);
+    log.push(...s.camapp.log.splice(0));
+    const rq = take.requests.slice(r0), evs = seq.filter(([, e]) => e !== 944);
+    const synced = log.filter(([k, d]) => k === 'take sync' && /synchronous TAKE_EXEC command 2 .* from 0x503ec117: to TAKE_MAIN natively/.test(d));
+    ok(synced.length === 1 && !log.some(([k, d]) => k === 'sync' && /^queue 90 /.test(d)), `${tag}: the prepare's synchronous TAKE_EXEC command 2 goes to TAKE_MAIN, not to S-MODACK: ${JSON.stringify(log.filter(([k]) => /sync/.test(k)))}`);
+    const k2 = rq.findIndex((q) => q.dir === 'in' && q.task === 'TAKE_MAIN' && q.queue === 'TAKE_EXEC' && q.command === 2);
+    const cmd2 = rq[k2];
+    ok(cmd2 && cmd2.state === 0 && cmd2.handler === IDLE_PREPARE, `${tag}: TAKE_MAIN takes command 2 in Idle (0) with the handler 0x503a1187: ${JSON.stringify(cmd2)}`);
+    const reply = rq.findIndex((q, k) => k > k2 && q.dir === 'out' && q.task === 'TAKE_MAIN' && cmd2 && q.queue === cmd2.reply && q.status === 0 && /^native: TAKE's reply/.test(q.answer));
+    const event = rq.findIndex((q, k) => k > k2 && q.dir === 'out' && q.task === 'TAKE_MAIN' && q.queue === 6 && q.event === TAKE_READY_EVENT);
+    ok(reply > k2 && event > reply, `${tag}: TAKE_MAIN replies status 0 to the send's own queue (${cmd2?.reply}), then posts 0x04080032 to queue 6: reply at ${reply}, event at ${event}`);
+    ok(evs.some(([p, e]) => p === PHASE_MOV_READY && e === TAKE_READY_FINISH) && evs.some(([p, e]) => p === PHASE_MOV_READY && e === REC_READY), `${tag}: the sequence takes 794 and RecReady (344) in 113: ${JSON.stringify(evs.slice(0, 10))}`);
+    const t30 = rq.findIndex((q) => q.dir === 'in' && q.task === 'TAKE_FUNC' && q.command === 30);
+    const asks = rq.slice(t30).filter((q) => q.dir === 'out').map((q) => `${q.task}>${q.name}:${q.command}`);
+    ok(t30 >= 0 && asks.includes('TAKE_FUNC>TAKE_FOCUS:2563') && asks.includes('TAKE_FUNC>TAKE_EXPOSE:3072') && asks.includes('TAKE_EXPOSE>EXP_MOVIE:1294') && asks.includes('TAKE_EXPOSE>EXP_MOVIE:1289'),
+      `${tag}: TAKE_FUNC takes command 30 and asks TAKE_FOCUS 0xa03 and TAKE_EXPOSE 0xc00, which asks EXP_MOVIE 1294 and 1289: ${asks.slice(0, 12).join(' ')}`);
+    ok(!rq.slice(t30).some((q) => q.dir === 'out' && q.task === 'TAKE_FUNC' && q.queue === 6) && last === PHASE_MOV_FINISH, `${tag}: TAKE_FUNC 30 does not reply (EXP_MOVIE waits for the frames) and the sequence stays in 114: phase ${last}`);
+  } catch (e) { bad.push(`${tag}: ${e.message.slice(0, 800)}`); checks++; }
+  x?.pl.close_session();
+  return { checks, bad };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const which = process.argv[2] ?? 'all';
+  const parts = { session: movieDialSession, control: movieDialControl, rec: movieRecSession, power: moviePowerSession, probe: movieRecProbe };
+  const run = which === 'all' ? Object.keys(parts) : [which];
+  let failed = 0;
+  for (const k of run) {
+    if (!parts[k]) { console.error(`test_moviedial.mjs: ${k}: not session, control, rec, power or probe`); process.exit(2); }
+    const r = await parts[k]();
+    console.log(`the mode dial's Movie (E143) ${k}: ${r.checks - r.bad.length}/${r.checks}`);
+    r.bad.forEach((x) => console.log('  ', x));
+    failed += r.bad.length;
+  }
+  process.exit(failed ? 1 : 0);
+}

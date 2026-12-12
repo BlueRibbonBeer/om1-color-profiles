@@ -1,0 +1,40 @@
+# Proprietary Olympus / OM SYSTEM firmware & NAND images
+*.BIN
+*.bin
+*.nand.bin
+*.omsd
+*.tgz
+*.tar.gz
+*.zip
+
+# Build & assembly artifacts
+*.o
+*.elf
+*.pyc
+__pycache__/
+stage*/build/
+stage3-tools/ccwheel-5p/build/
+stage3-tools/ccwheel-b/build/
+stage3-tools/cc2/build*/
+
+# Runtime outputs, emulator state & screenshots
+out-fs1/
+output/
+out-color-profiles/
+firmware-contrast/
+shots/
+nvram*.json
+*.log
+*.jsonl
+*.png
+!emulator/om-emu/docs/img/*.png
+
+# Emulator runtime / unpacked firmware blobs
+emulator/om-emu/fw/
+emulator/om-emu/unpacked/
+emulator/om-emu/out/
+emulator/om-emu/node_modules/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

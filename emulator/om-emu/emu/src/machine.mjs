@@ -1,0 +1,637 @@
+// The OM-Emu board and its debugger API. The API follows the GDB remote protocol's packets: registers 'g'/'G',
+// breakpoints Z0/z0, continue 'c' (main-loop visits, interrupt acceptance before the breakpoint check), single step
+// 's' (no breakpoint, no interrupt), debugger memory 'm'/'M'. One machine per realm: createMachine() replaces the
+// previous one, whose object then refuses every call.
+import { BOARD, boardKnows } from './fw/board.mjs';
+import { IMAGE_BASE } from './fw/model.mjs';
+import * as mem from './core/mem.mjs';
+import { Fault, Unported, TbUndecidable, K_RAM, K_ROM, K_ROMD, K_MMIO, BUS, addRegion, allocWindow } from './core/mem.mjs';
+import { R, S, PC, PSW, MDR, UNDEF, HAZ, HI, UC, UD, UV, resetCpu, execInterrupt, getRegs, setRegs, limitFault, trapLines, admits, setExecTrace, setCoverage, setFetchGuard } from './core/cpu.mjs';
+import { run, resetInterp, configureInterp, setBreakpoints, setWatch, windowRemapped, stepAny, setForceHelper, flushDecode, interpState, setInterpState, setProbes, probeStep, RUN_VISIT, RUN_LIMIT, RUN_FAULT, RUN_BP } from './core/interp.mjs';
+import { Intc, setIrqTrace } from './dev/intc.mjs';
+import { snapshotDevices, restoreDevices, devicesBytes } from './debug/snapshot.mjs';
+import { Clock, Timer } from './dev/timer.mjs';
+import { Scheduler, MachineTime, CoreWake } from './dev/sched.mjs';
+import { Vsc } from './dev/vsc.mjs';
+import { Bus } from './dev/bus.mjs';
+import { Engine } from './dev/engine.mjs';
+import { Stub } from './dev/stub.mjs';
+import { Scpu } from './dev/scpu.mjs';
+import { Hdmi } from './dev/hdmi.mjs';
+import { AudioPort } from './dev/audio.mjs';
+import { LinkPins } from './dev/linkpins.mjs';
+import { GioKeyPins } from './dev/gio.mjs';
+import { LensSsc } from './dev/lensssc.mjs';
+import { MecUnit } from './dev/mec.mjs';
+import { Dml } from './dev/dml.mjs';
+import { Pdt } from './dev/pdt.mjs';
+import { Ems1 } from './dev/ems1.mjs';
+import { Imgpro } from './dev/imgpro.mjs';
+import { ImgPipe } from './dev/imgpipe.mjs';
+import { Imgpro11 } from './dev/imgpro11.mjs';
+import { DpcTriggers } from './dev/dpc.mjs';
+import { Timer2 } from './dev/timer2.mjs';
+import { Adc } from './dev/adc.mjs';
+import { Cores } from './core/cores.mjs';
+import { setCpuFaults, cpuFaultMode } from './core/cpufaults.mjs';
+import { hex8 } from './util/hex.mjs';
+
+export { Unported, TbUndecidable };
+export class HostStopped extends Error {       // a run or write call after a host error stopped the machine mid-instruction
+  constructor(what, cause) { super(`${what}: the machine stopped on a host error (${cause.name}: ${cause.message.split('\n')[0]})`); this.name = 'HostStopped'; this.cause = cause; }
+}
+export class Aborted extends Error {           // any call on a machine after abort() ended its paused continue
+  constructor() { super('machine aborted (abort() ended its paused continue)'); this.name = 'Aborted'; }
+}
+export class RspError extends Error {          // the debug stub's error reply (E14, E22)
+  constructor(code) { super(code); this.code = code; this.name = 'RspError'; }
+}
+// An instruction fetched from a range the boot does not load (the unloaded option, S-STALERAM), refused before it runs:
+// pc and the range ({lo, hi, ...} as the option gave it). A host error: the machine then refuses to run (HostStopped)
+export class UnloadedCode extends Error {
+  constructor(message, pc, gap) { super(message); this.name = 'UnloadedCode'; this.pc = pc >>> 0; this.gap = gap; }
+}
+const HLE_BASE = 0x89A30000, HLE_SIZE = 0x4000, HLE_MAGIC = 0x31454C48;
+// the lab's doorbell of the SCPU interface (src/dev/scpu.mjs): the input levels of its ports
+export const SCPU_DOORBELL = 0x89A40000;
+// the HDMI port's lab window (the sink's EDID) and doorbell (the cable), with the hdmi option (src/dev/hdmi.mjs)
+export const HDMI_WINDOW = 0x89A50000, HDMI_DOORBELL = 0x89A51000;
+let generation = 0;
+const LONG_CONT = 50000;
+// S-STALERAM's fetch guard (cpu.mjs setFetchGuard): refuses an instruction with a byte in one of the gaps, in either
+// DRAM view
+function fetchGuard({ gaps, message }) {
+  const lo0 = Math.min(...gaps.map((g) => g.lo)), hi0 = Math.max(...gaps.map((g) => g.hi));
+  return (pc, len) => {
+    for (let k = 0; k < len; k++) {
+      let a = (pc + k) >>> 0;
+      if (a >= 0xA0000000 && a < 0xC0000000) a -= 0x40000000;
+      if (a < lo0 || a >= hi0) continue;
+      const g = gaps.find((x) => a >= x.lo && a < x.hi);
+      if (g) throw new UnloadedCode(message(g, pc >>> 0), pc, g);
+    }
+  };
+}
+// The creation registry (src/debug/, the trace and snapshot gates): every function registered here is called with each
+// new machine at the end of createMachine. Returns the function that unregisters it.
+const ON_MACHINE = [];
+export function onMachine(fn) {
+  ON_MACHINE.push(fn);
+  return () => { const i = ON_MACHINE.indexOf(fn); if (i >= 0) ON_MACHINE.splice(i, 1); };
+}
+
+// options: mutant (a negative control: check_irq's 20..31 in the CPU, INTC and timer, check_perf's 1 to 9 in the
+// interpreter; 0 none), oneInsn (the one-instruction mode: one instruction per TB), keepStderr (keep
+// every stderr line: MenuLab.scpu_commands reads it whole; default a 2,000-line ring), coverage (an execution-coverage
+// collector, bin/fwmap.mjs cover: its mark(pc) is called with the pc of every instruction the CPU runs, at least once
+// each, and HLE calls its stub(pc, name) for every stand-in that fires; null, the default: none, and nothing changes),
+// hdmi (the HDMI port's transmitter, its hot-plug pin and the sink, src/dev/hdmi.mjs; false, the default: none, and
+// their addresses stay the lab stub's), audio (the audio serial port and the SCA page, src/dev/audio.mjs; false, the
+// default: none, and their addresses stay the lab stub's), cores (a second MN103 core on the bus, src/core/cores.mjs:
+// {second: its core number, quantum: the interleave's instructions}; null, the default: CPU 0 alone, nothing changes),
+// unloaded (S-STALERAM: {gaps: [{lo, hi, ...}], fill, message(gap, pc)}, the run-time ranges of the image the boot does
+// not load, src/fw/sections.mjs bootLoads: their DRAM holds the byte fill instead of the image's, and an instruction
+// with a byte there is refused before it runs, UnloadedCode with message(gap, pc); reads and writes there are not
+// watched; null, the default: the whole image in DRAM, nothing changes), fetchAudit (fn(pc, len), called as the fetch
+// guard is, after S-STALERAM's: it records and returns, src/lab/secready.mjs's watch, --sec-ready; null, the default:
+// none, and nothing changes), strict (the strict mode, src/lab/strict.mjs: {stores, reads, report}, src/core/mem.mjs
+// setStrict's; null, the default: off, nothing changes), cpuFaults (the CPU's strictness faults, src/core/cpufaults.mjs:
+// 'lenient', the default since 2026-12-02, each completes with its named assumption's value and is counted; 'strict',
+// every such case is the fault it always was, kept selectable and pinned where a check tests the faults).
+// acceptAny (interrupt acceptance at any instruction boundary,
+// src/core/interp.mjs configureInterp and the ISA spec 11.6: the looks of the TB-layout model and its refusals give way
+// to a look at the next boundary; the labs' kernels open the gate anywhere, src/lab/kernel.mjs; true, the default
+// since 2026-12-02; false: the TB-layout look model with the gate at the idle point, H-IRQGATE, kept selectable).
+// time (machine-owned time, src/dev/sched.mjs: {nsPerInsn,
+// quantum, cores: 'all' | 'core0'}: the instructions move the lab clock, every core's by default (A-CORETIME), the
+// device event scheduler is devices.sched and the timer units' expiries are its events, and with the cores option a
+// request rising for an asleep core is its event too (devices.corewake, A-COREWAKE); absent, the default since
+// 2026-12-03: TIME_DEFAULT, every field at its default (A-INSNTIME 2 ns, A-TIMESLICE, A-CORETIME 'all'); null: lab
+// time, the lab clock moving only by the lab's doorbells, kept selectable for comparison: OM_MACHINE time=lab).
+export const WATCH_LOG_MAX = 200000;
+export const TIME_DEFAULT = Object.freeze({});
+export function createMachine({ rom, dramBytes = BOARD.dram_size, insnLimit = 1000000, clock = () => performance.now(), mutant = 0, oneInsn = false, keepStderr = false, coverage = null, hdmi = false, audio = false, cores: coresOpt = null, unloaded = null, fetchAudit = null, strict = null, cpuFaults = 'lenient', acceptAny = true, time = TIME_DEFAULT } = {}) {
+  if (dramBytes > mem.DRAM_MAX || dramBytes < 64 << 20) throw new Error(`om-emu: DRAM must be 64..${mem.DRAM_MAX >> 20} MiB`);
+  const myGen = ++generation;
+  const tCreate = clock();
+  mem.initMemory(dramBytes);
+  resetCpu(insnLimit);
+  resetInterp();
+  S.mutant = mutant | 0;
+  setCpuFaults(cpuFaultMode(cpuFaults));
+  S.vectorPage = BOARD.vector_page;              // the board's interrupt vectors' page (src/fw/board.mjs)
+  configureInterp({ mutant, oneInsn, acceptAny });
+  setCoverage(coverage === null ? null : coverage.mark);
+  const stderrLines = [];
+  let stderrBase = 0;                           // global index of stderrLines[0] (older lines are dropped)
+  // guestMs: time inside cont/step, the OSD engine's synchronous command execution (engineMs) and the VSC's COMPOSE
+  // (composeMs, inside the doorbell store's step) included; long*: the
+  // continues of LONG_CONT instructions or more; createMs: this createMachine call.
+  const stats = { insns: 0, guestMs: 0, engineMs: 0, composeMs: 0, conts: 0, steps: 0, longInsns: 0, longMs: 0, longEngineMs: 0, createMs: 0 };
+  const m = {
+    gen: myGen, clock, stats, mutant: mutant | 0, oneInsn: !!oneInsn, cpuFaults: cpuFaultMode(cpuFaults), acceptAny: !!acceptAny,
+    machineTime: time !== null,
+    gen: myGen, clock, stats, mutant: mutant | 0, oneInsn: !!oneInsn, machineTime: time !== null,
+    stderr(line) { stderrLines.push(line); if (!keepStderr && stderrLines.length > 2000) { stderrLines.splice(0, 1000); stderrBase += 1000; } },
+    stderrCount() { return stderrBase + stderrLines.length; },
+    // The device and trap lines from global index k on (test aid: the lines between two device-vector snapshots).
+    stderrSince(k) {
+      if (k < stderrBase) throw new Error(`stderrSince(${k}): lines before ${stderrBase} were dropped`);
+      return stderrLines.slice(k - stderrBase);
+    },
+    // The lines kept from index k on: {first (the index of the first one: k, or the oldest kept line when the ring
+    // dropped lines past k), lines}.
+    stderrFrom(k) {
+      const first = Math.max(k, stderrBase);
+      return { first, lines: stderrLines.slice(first - stderrBase) };
+    },
+  };
+  mem.ctx.pc = () => R[PC] >>> 0;
+  mem.ctx.insns = () => S.insns;
+  mem.ctx.mdr = () => R[MDR] >>> 0;
+  // the debug hooks start off (mem.initMemory, resetCpu, resetInterp and the Intc constructor reset theirs)
+  let inCont = false;                           // inside a continue: a stopping watchpoint ends it (S.kick)
+  let lastStop = null;                          // the last run's end: {kind: 'break'|'fault'|'limit'|'paused'|'watch'|'undecidable', code}
+  let lastWatch = null;                         // the watchpoint hit that ended the last run (watchHit)
+  // The watch log keeps the newest hits: at WATCH_LOG_MAX entries the oldest half is dropped and counted (a log
+  // watchpoint on a hot address fills millions a second; an unbounded log ran node out of heap).
+  let watchLog = [], watchDropped = 0;
+  const logHit = (rec) => {
+    watchLog.push(rec);
+    if (watchLog.length >= WATCH_LOG_MAX) { watchLog.splice(0, WATCH_LOG_MAX / 2); watchDropped += WATCH_LOG_MAX / 2; }
+  };
+  // A single step that hits a watchpoint leaves a debug stop pending (the step itself reported the stop): the next step
+  // or continue stops at once without executing anything.
+  let pendingDebug = false;
+  const watchHooks = { stop() { if (inCont) S.kick = true; }, log: logHit };
+  // memory
+  addRegion({ base: 0x50000000, size: mem.ROM_SIZE, kind: K_ROM, off: mem.ROM_OFF, name: 'om1.code' });
+  addRegion({ base: 0x60000000, size: dramBytes, kind: K_RAM, off: mem.DRAM_OFF, name: 'om1.dram' });
+  addRegion({ base: 0xA0000000, size: dramBytes, kind: K_RAM, off: mem.DRAM_OFF, name: 'om1.dram-uncached' });
+  addRegion({ base: 0x00000000, size: mem.LOW_SIZE, kind: K_RAM, off: mem.LOW_OFF, name: 'om1.lab-low-ram' });
+  addRegion({ base: BOARD.sram, size: BOARD.sram_size, kind: K_RAM, off: allocWindow(BOARD.sram_size), name: `om1.sram-${BOARD.sram.toString(16)}` });
+  // the hardware semaphores: one byte register per group, BOARD.isc.stride apart (E143 0x97000000, 0x40)
+  const ISC = BOARD.isc.base, ISC_STRIDE = BOARD.isc.stride;
+  const isc = new Uint8Array(BOARD.isc.groups);
+  const unknown = (dev, kind, base, off, size, value, dbg) => {
+    if (!dbg) m.stderr(`om-emu: ${dev} UNKNOWN ${kind} ${hex8(base + off)} size ${size} value ${hex8(value)} pc ${hex8(R[PC])}`);
+    throw BUS;
+  };
+  addRegion({ base: ISC, size: isc.length * ISC_STRIDE, kind: K_MMIO, name: 'om1.isc-locks', dev: {
+    read: (a, w, dbg) => { const off = a - ISC; if (w !== 1 || (off % ISC_STRIDE)) unknown('isc', 'read', ISC, off, w, 0, dbg); return isc[off / ISC_STRIDE]; },
+    write: (a, v, w, dbg) => { const off = a - ISC; if (w !== 1 || (off % ISC_STRIDE)) unknown('isc', 'write', ISC, off, w, v, dbg); isc[off / ISC_STRIDE] = v; } } });
+  const lclock = new Clock();
+  const bus = new Bus(m, boardKnows('play_banks') ? BOARD.play_banks : null);
+  bus.onRemap = windowRemapped;                // the decode slots of window pcs, the main-loop return (interp.mjs)
+  const intc = new Intc(m);
+  const scpu = new Scpu(m, lclock, intc, SCPU_DOORBELL);
+  const hdmiPort = hdmi ? new Hdmi(m, intc, HDMI_WINDOW, HDMI_DOORBELL) : null;
+  // the sub-CPU link's GIO pins, on a board that gives them (src/dev/linkpins.mjs; the lab wires the sub-CPU)
+  const linkPins = boardKnows('scpu_link') ? new LinkPins(m, intc, BOARD.scpu_link) : null;
+  // UI_IN's GIO key pins, on a board that gives them (src/dev/gio.mjs; the lab sets their levels, H-GIOKEYS)
+  const gioKeys = boardKnows('gio_keys') ? new GioKeyPins(m, intc, BOARD.gio_keys) : null;
+  // the lens mount's controller, the FCS unit's words and the detect pin, and the deferred-call triggers, on a board
+  // that gives them (src/dev/lensssc.mjs, src/dev/dpc.mjs; passive until the lab connects a lens or a post writes)
+  const lensSsc = boardKnows('lens') ? new LensSsc(m, intc, bus, BOARD.lens) : null;
+  // the shutter mechanism's unit and the strobe's control unit, on the boards that give them (src/dev/mec.mjs)
+  const mecUnit = boardKnows('mec') ? new MecUnit(m, BOARD.mec) : null;
+  const dpc = boardKnows('dpc') ? new DpcTriggers(m, intc, BOARD.dpc) : null;
+  const engine = new Engine(m, bus, intc);
+  const vsc = new Vsc(m, lclock, intc, bus, rom);
+  // the device event scheduler (the time option), in the timer's place among the lab clock's sources
+  const sched = time !== null ? new Scheduler(lclock) : null;
+  const timer = new Timer(m, lclock, intc, sched);
+  // after the timer, so that the lab clock's sources keep their order (the RUN_TO_EVENT result's bits)
+  const audioPort = audio ? new AudioPort(m, lclock, intc, bus, BOARD.audio) : null;
+  // the DML engine, on a board that gives it (src/dev/dml.mjs; passive until the firmware writes it), last of the lab
+  // clock's sources for the same reason
+  const dml = boardKnows('dml') ? new Dml(m, lclock, intc, bus, BOARD.dml) : null;
+  // the PDT / TRC unit, on a board that gives it (src/dev/pdt.mjs; passive until the firmware writes it), after the DML
+  const pdt = boardKnows('pdt') ? new Pdt(m, lclock, intc, BOARD.pdt) : null;
+  // the EMS1 engine, on a board that gives it (src/dev/ems1.mjs; passive until the firmware writes it), after the PDT
+  const ems1 = boardKnows('ems1') ? new Ems1(m, lclock, intc, BOARD.ems1) : null;
+  // the imgpro unit at 0x9c600000, on a board that gives it (src/dev/imgpro.mjs; passive until the firmware writes it),
+  // after the EMS1 engine
+  const imgpro = boardKnows('imgpro') ? new Imgpro(m, lclock, intc, bus, BOARD.imgpro) : null;
+  // the image library's pipeline block and the JPEG codec, on a board that gives them (src/dev/imgpipe.mjs; passive
+  // until the firmware writes them), after the imgpro unit
+  const imgpipe = boardKnows('imgpipe') ? new ImgPipe(m, lclock, intc, bus, BOARD.imgpipe) : null;
+  // the image library's unit 11 at 0x9c400000, on a board that gives it (src/dev/imgpro11.mjs; passive until the firmware
+  // writes it), after the pipeline block
+  const imgpro11 = boardKnows('imgpro11') ? new Imgpro11(m, lclock, intc, BOARD.imgpro11) : null;
+  // unit 12 at 0x9c480000, the same model with its layout (src/dev/imgpro11.mjs S-IMGPRO12), after unit 11
+  const imgpro12 = boardKnows('imgpro12') ? new Imgpro11(m, lclock, intc, BOARD.imgpro12, 12) : null;
+  const stub = new Stub(m);
+  // the E118 family's second timer unit, on a board that gives it (src/dev/timer2.mjs; passive until the firmware starts
+  // a channel), before the A/D converter among the lab clock's sources; it reads clock 19's divider words from the stub as the CPU would
+  const stubWord = (a) => { try { return stub.read(a, 4, true); } catch (e) { if (e === BUS) return null; throw e; } };
+  const timer2 = boardKnows('timer2') ? new Timer2(m, lclock, intc, BOARD.timer2, stubWord, sched) : null;
+  // the A/D converter, on a board that gives it (src/dev/adc.mjs; passive until the firmware starts a conversion),
+  // after the second timer unit: the last of the lab clock's sources
+  const adc = boardKnows('adc') ? new Adc(m, lclock, intc, BOARD.adc) : null;
+  // every set_irq(true) kicks the CPU (S.kick: the next TB start looks, interp.mjs)
+  intc.connect((requested) => { S.irqReq = requested; if (requested) S.kick = true; else S.irqWait = false; });
+  // the second core (src/core/cores.mjs), which takes over the controller's request callbacks
+  const cores = coresOpt === null ? null : new Cores(m, intc, coresOpt);
+  // H-IRQSTUB (acceptAny, ISA spec 11.6): the pcs of the lab's own stub code ([lo, hi) ranges the lab gives with
+  // setStubCode), where an admitted interrupt waits as for undefined flags (irq_wait) until the stub has left; null: none
+  let stubCode = null;
+  // machine-owned time (the time option): CPU 0's instruction counter, core 0's saved one during the second core's turn
+  // ('core0': CPU 0's counter, core 0's saved one during another core's turn; 'all': the running core's and every
+  // other core's saved one)
+  const countInsns = (rule) => {
+    if (cores === null) return S.insns;
+    if (rule === 'core0') return cores.cur !== 0 ? cores.ctx[0].S.insns : S.insns;
+    let n = S.insns;
+    for (const id of cores.ids) if (id !== cores.cur) n += cores.ctx[id].S.insns;
+    return n;
+  };
+  const mtime = time === null ? null : new MachineTime(lclock, time, countInsns);
+  mem.ctx.io = mtime === null ? null : () => mtime.sync();
+  // A-COREWAKE: with the cores option, a request rising for an asleep core is the scheduler's event at that instant,
+  // and another core's turn is sliced at the events as core 0's continue is
+  const coreWake = mtime !== null && cores !== null ? new CoreWake() : null;
+  if (coreWake !== null) {
+    cores.time = mtime;
+    cores.wakeAt = (n) => sched.at(lclock.t, coreWake, n);
+    cores.wakeDue = coreWake.due;
+  }
+  S.intc = {
+    level: () => intc.irqLevel(R[PC]), accepted: (level, pc, insns) => intc.irqAccepted(level, pc, insns),
+    held: () => {
+      if (stubCode === null) return false;
+      const pc = R[PC] >>> 0;
+      for (let k = 0; k < stubCode.length; k += 2) if (pc >= stubCode[k] && pc < stubCode[k + 1]) return true;
+      return false;
+    },
+    // the kick refusals: would a look at pc take (or wait for) the request, with the gate (or ignoring it)
+    admitted: (pc, ignoreGate) => admits(ignoreGate ? intc.levelAny() : intc.irqLevel(pc)),
+    gateMode: () => intc.gateMode(),
+  };
+  let builtins = new Set();                     // the PERF2 builtin pcs the harness's current loop folds (refusal d)
+  const hleOff = allocWindow(HLE_SIZE);
+  new Uint32Array(mem.buf, hleOff, 1)[0] = HLE_MAGIC;
+  addRegion({ base: HLE_BASE, size: HLE_SIZE, kind: K_ROMD, off: hleOff, name: 'om1.lab-hle',
+    dev: { romdWrite: (a, v, w) => unknown('hle', 'write', HLE_BASE, a - HLE_BASE, w, v, false) } });
+  // the descrambled main code: flash view 0x50000000 and its run-time copy at the model's image base (E143
+  // 0x60021020), the whole run-time image (src/fw/expand.mjs, with the reset head's copies past the block)
+  const n1 = Math.min(rom.length, mem.ROM_SIZE), copy = mem.DRAM_OFF + (IMAGE_BASE - 0x60000000);
+  if (IMAGE_BASE < 0x60000000 || IMAGE_BASE - 0x60000000 + rom.length > dramBytes) throw new Error(`createMachine: the run-time image ${hex8(IMAGE_BASE)}+0x${rom.length.toString(16)} is outside the DRAM 0x60000000+0x${dramBytes.toString(16)}`);
+  mem.U8.set(rom.subarray(0, n1), mem.ROM_OFF); mem.markDirty(mem.ROM_OFF, n1);
+  mem.U8.set(rom, copy);
+  // S-STALERAM: the ranges the boot does not load hold the fill in DRAM (the flash view keeps the block as it is)
+  for (const g of unloaded?.gaps ?? []) {
+    if (g.lo < IMAGE_BASE || g.hi > IMAGE_BASE + rom.length || g.lo >= g.hi) throw new Error(`createMachine: the unloaded range ${hex8(g.lo)}..${hex8(g.hi)} is not inside the run-time image`);
+    mem.U8.fill(unloaded.fill, copy + (g.lo - IMAGE_BASE), copy + (g.hi - IMAGE_BASE));
+  }
+  mem.markDirty(copy, rom.length);
+  const stale = unloaded?.gaps.length ? fetchGuard(unloaded) : null;
+  setFetchGuard(stale && fetchAudit ? (pc, len) => { stale(pc, len); fetchAudit(pc, len); } : stale ?? fetchAudit);
+  if (strict !== null) mem.setStrict(strict);
+  // The flash library's window (src/fw/board.mjs; E143 has none, its lab never reaches one): RAM holding the part of
+  // the main block the boot copies there, which later builds call by address (E147: the image head at 0x3FFDEFE0,
+  // a d32 call from flash into it, X; E144: file 0x1681fe0, 6 KiB at 0x47000800, the reset head's copy, D).
+  if (BOARD.library) {
+    const { base, size, image: [from, len, at] } = BOARD.library, off = allocWindow(size);
+    mem.U8.set(rom.subarray(from, Math.min(from + len, rom.length, from + size - at)), off + at); mem.markDirty(off, size);
+    addRegion({ base, size, kind: K_RAM, off, name: `om1.on-chip-ram-${base.toString(16)}` });
+  }
+  // the lab's scratch RAM when the model's firmware uses E143's (src/fw/board.mjs)
+  if (BOARD.scratch) {
+    const { base, size } = BOARD.scratch;
+    addRegion({ base, size, kind: K_RAM, off: allocWindow(size), name: 'om1.lab-scratch' });
+  }
+
+  let gen = myGen;
+  const live = () => { if (gen !== generation) throw gen === -1 ? new Aborted() : new Error('machine replaced by a newer createMachine()'); };
+  let chain = null;                            // a paused continue (cont with a budget)
+  // A host error (Unported, a bug: anything but a CPU Fault) thrown inside cont/resume/step leaves the CPU in the middle
+  // of an instruction, a state the CPU model cannot resume from. The machine then refuses to run or be written
+  // (HostStopped); reads stay allowed for the post-mortem (divergence reports read registers and device state). A
+  // TB-layout refusal (TbUndecidable) is thrown at an instruction boundary instead: the continue ends with lastStop
+  // kind 'undecidable' and the machine stays runnable; the error still reaches the caller.
+  let failed = null;
+  let timeKick = false;                         // the time option: a request raised at a slice's end, for the next
+  const runnable = (what) => { if (failed !== null) throw new HostStopped(what, failed); };
+  const budgetOk = (b) => b === Infinity || (Number.isInteger(b) && b >= 1);
+  const notPaused = (what) => { if (chain !== null) throw new Error(`${what}: a continue is paused (resume or abort it first)`); };
+  // Every CPU fault writes its trap line (after any device line the faulting access wrote).
+  const trap = (f) => { for (const line of trapLines(f, R[PC])) m.stderr(line); };
+  // The insn limit reached: fault 7, unless the next instruction's code fetch faults first (fault 2, not counted;
+  // cpu.mjs limitFault), which the stop then reports.
+  const limitStop = () => { const f = limitFault(); trap(f); return f.code === 7 ? { kind: 'limit', code: 7 } : { kind: 'fault', code: f.code }; };
+  Object.assign(m, {
+    cores,
+    devices: { intc, timer, engine, vsc, bus, stub, scpu, clock: lclock, ...(hdmiPort ? { hdmi: hdmiPort } : {}), ...(audioPort ? { audio: audioPort } : {}), ...(linkPins ? { linkpins: linkPins } : {}), ...(gioKeys ? { gio_keys: gioKeys } : {}),
+      ...(lensSsc ? { lens: lensSsc } : {}), ...(mecUnit ? { mec: mecUnit } : {}), ...(dpc ? { dpc } : {}), ...(dml ? { dml } : {}), ...(pdt ? { pdt } : {}), ...(ems1 ? { ems1 } : {}),
+      ...(imgpro ? { imgpro } : {}), ...(imgpipe ? { imgpipe } : {}), ...(imgpro11 ? { imgpro11 } : {}), ...(imgpro12 ? { imgpro12 } : {}), ...(timer2 ? { timer2 } : {}), ...(adc ? { adc } : {}),
+      ...(sched ? { sched } : {}), ...(mtime ? { time: mtime } : {}), ...(coreWake ? { corewake: coreWake } : {}) },
+    // the time option's state: {nsPerInsn, quantum, cores (the rule), retired (the instructions the machine counted
+    // by the rule), ns (the lab time they took), slices, t (the lab time), events (the scheduler's events fired),
+    // with the cores option wakes (the A-COREWAKE events fired) and per (each core's instructions in the lab's turns;
+    // with the 'core0' rule core 0's alone move the clock)}; null without it
+    timeState() {
+      live();
+      if (mtime === null) return null;
+      const st = { ...mtime.state(), events: sched.fired };
+      if (coreWake !== null) {
+        st.wakes = coreWake.events;
+        // (the other cores' turn instructions, Cores.stats; core 0's the rest of the counted ones)
+        const other = cores.others.map((id) => [id, cores.statsOf[id].insns]);
+        st.per = Object.fromEntries([[0, mtime.cores === 'all' ? st.retired - other.reduce((a, [, n]) => a + n, 0) : st.retired], ...other]);
+      }
+      return st;
+    },
+    // H-LABWAIT (src/dev/sched.mjs MachineTime.hold): the lab's own wait code begins (true) or ends (false); its
+    // instructions move no time. Returns the hold before the call; false (and nothing) without the time option.
+    timeHold(on) { live(); return mtime === null ? false : mtime.hold(on); },
+    // the lab clock's next event (ns; CLOCK_NONE when none is due), null without the time option (src/lab/display.mjs
+    // run_to_event)
+    timeNext() { live(); return mtime === null ? null : lclock.next(); },
+    getRegs() { live(); return getRegs(); },
+    // 'p' / 'P' (registers 0..15 as cpu.mjs getRegs / setRegs, and the lab registers 16..19: HI, unit C,
+    // unit D, unit V); null for a register the stub does not have.
+    getReg(n) {
+      live();
+      if (n < 0) return null;
+      if (n < 15) return R[n] >>> 0;
+      if (n === 15) return S.insns % 4294967296;
+      return n <= 19 ? R[[HI, UC, UD, UV][n - 16]] >>> 0 : null;
+    },
+    setReg(n, v) {
+      live(); runnable('setReg'); notPaused('setReg');
+      if (n < 0 || n > 19) return false;
+      if (n < 15) {
+        R[n] = v | 0;
+        if (n === PSW) { R[PSW] &= 0xffff; R[UNDEF] = 0; R[HAZ] = 0; }   // a debugger-written PSW is defined
+      } else if (n === 15) S.insns = v >>> 0;
+      else R[[HI, UC, UD, UV][n - 16]] = n === 19 ? v & 1 : v | 0;
+      return true;
+    },
+    setRegs(r16) { live(); runnable('setRegs'); notPaused('setRegs'); setRegs(r16); },
+    setBreakpoints(pcs) { live(); runnable('setBreakpoints'); notPaused('setBreakpoints'); setBreakpoints(pcs); },
+    // The breakpoints that are PERF2 builtin pcs (src/lab/hle.mjs's builtin stubs): an instruction raising a request
+    // right before one is refusal (d).
+    setBuiltins(pcs) { live(); if (pcs.length || builtins.size) builtins = new Set(pcs); },
+    // H-IRQSTUB: the lab's stub code as [[lo, hi], ...] (pcs lo <= pc < hi), where an interrupt is not accepted (the
+    // interrupt waits, looked at after every instruction, until pc leaves it); only with acceptAny, whose looks reach
+    // such pcs (the TB-layout model's gate admits the idle point alone). [] or null: none.
+    setStubCode(ranges) {
+      live();
+      if (ranges !== null && !this.acceptAny) throw new Error('setStubCode: only with acceptAny');
+      stubCode = ranges === null || !ranges.length ? null : ranges.flatMap(([lo, hi]) => [lo >>> 0, hi >>> 0]);
+    },
+    // cont({budget}): a continue that pauses after about `budget` instructions (at the first instruction boundary
+    // at or past it, never inside a one-instruction-TB run's visit) and returns 'paused'; resume({budget}) goes on with
+    // it and abort() ends it and the machine at once (only a paused continue can be aborted; every later call throws
+    // Aborted). budget: a positive integer or Infinity. The run loop is the same: a pause is run()'s budget return,
+    // where no main-loop visit is pending (run() returns RUN_VISIT before it tests the budget), so a chain of slices
+    // takes exactly the interrupt looks and stops of one unsliced continue. Returns 'stop' when the continue has ended (breakpoint, fault,
+    // insn-limit). A chain counts as one continue in stats. While paused only getRegs, dbgRead, resume, halt and abort
+    // are allowed: a debugger write could raise a request that would only be seen at the next real 'c' visit.
+    cont({ budget = Infinity } = {}) {
+      live(); runnable('cont'); notPaused('cont');
+      if (!budgetOk(budget)) throw new RangeError(`cont: budget ${budget}: a positive instruction count or Infinity`);
+      stats.conts++;
+      if (pendingDebug) { pendingDebug = false; lastWatch = null; lastStop = { kind: 'break', code: 0 }; return 'stop'; }
+      chain = { i0: S.insns, e0: stats.engineMs, ms: 0 };
+      setWatch(intc.gateMode() === 1 ? intc.gatePc() : -1, builtins);    // refusals c and d
+      return this._run(budget, true);
+    },
+    resume({ budget = Infinity } = {}) {
+      live(); runnable('resume');
+      if (chain === null) throw new Error('resume: no paused continue');
+      if (!budgetOk(budget)) throw new RangeError(`resume: budget ${budget}: a positive instruction count or Infinity`);
+      return this._run(budget, false);
+    },
+    abort() {
+      live();
+      if (chain === null) throw new Error('abort: no paused continue');
+      chain = null; gen = -1;                  // every later call, resume included, throws Aborted
+    },
+    // halt(): ends a paused continue where it paused, leaving the machine runnable (lastStop kind 'halt'). The pause is
+    // an instruction boundary with no main-loop visit pending, so the machine stands as after a breakpoint stop there:
+    // the next continue visits first.
+    halt() {
+      live();
+      if (chain === null) throw new Error('halt: no paused continue');
+      this._endChain();
+      lastStop = { kind: 'halt', code: 0 };
+    },
+    paused() { return chain !== null; },
+    // The debug stop a single step's watchpoint hit left pending (pendingDebug), dropped: the caller reported the hit
+    // itself (src/lab/sim.mjs's live debugger), so the next step or continue runs.
+    dropPendingStop() { live(); pendingDebug = false; },
+    _run(budget, visit) {
+      const t0 = clock();
+      let result = 'stop';
+      if (mtime !== null) mtime.begin();
+      lastWatch = null; mem.clearWatchHit();
+      inCont = true;
+      try {
+        for (;;) {
+          if (visit && S.irqReq) execInterrupt();
+          // a stopping watchpoint hit (a debugger watch, mem.mjs): the continue ends after the accessing instruction,
+          // without the main-loop visit, which the next continue makes (cont visits first), as after a breakpoint
+          if (mem.WHIT !== null) { result = 'watch'; lastStop = { kind: 'watch', code: 0 }; break; }
+          let resumed = !visit;                   // resume(): the paused continue goes on, no visit between
+          visit = false;
+          let r;
+          if (mtime === null) r = cores === null ? run(budget, resumed) : cores.run0(budget, resumed);
+          else {
+            // machine time: slices that end where the next event falls due (MachineTime.budget), the time committed
+            // after each; a request an event raised is handed to the next slice as a kick (run()'s, Cores.run0's),
+            // through a budget pause too
+            if (!resumed) timeKick = false;
+            for (;;) {
+              // the woken cores' turns (A-COREWAKE) first, before core 0's next instruction; a request they raise for
+              // core 0 is its kick
+              if (coreWake !== null && coreWake.due.length && !mtime.held) {
+                if (cores.runWoken()) timeKick = true;
+                const k0 = S.kick;
+                S.kick = false; mtime.sync();
+                if (S.kick) timeKick = true;
+                S.kick = k0;
+              }
+              // acceptAny (ISA spec 11.6): a request a commit at this slice boundary raised (the last slice's events,
+              // the woken cores' turns) is looked at here, at the boundary after the instruction that reached its
+              // time, as kickLook looks right after an instruction that raised one; handed to run() as a kick it
+              // would be looked at only after core 0's next instruction, and not at all when core 0 stands at a
+              // breakpoint (run() stops there first: the lab's idle point would see it presented, not taken)
+              if (timeKick && acceptAny) { timeKick = false; r = RUN_VISIT; break; }
+              const i0 = S.insns, b = mtime.budget(budget), k = timeKick;
+              timeKick = false;
+              r = cores === null ? run(b, resumed, k) : cores.run0(b, resumed, k);
+              const n = S.insns - i0;
+              S.kick = false;
+              mtime.sync();
+              mtime.slices++;
+              timeKick = S.kick; S.kick = false;
+              // a slice that stopped at a breakpoint arrival whose commit raised a request looks before the stop, as
+              // an instruction's own raise is looked at before the next pc's breakpoint (acceptAny, above)
+              if (r === RUN_BP && timeKick && acceptAny) { timeKick = false; r = RUN_VISIT; }
+              if (r !== RUN_LIMIT || (S.limit && S.insns >= S.limit) || n >= budget) break;
+              budget -= n; resumed = true;
+            }
+          }
+          if (r === RUN_VISIT) { if (mem.WHIT !== null) continue; visit = true; continue; }
+          if (r === RUN_LIMIT) {
+            if (S.limit && S.insns >= S.limit) lastStop = limitStop();
+            else { result = 'paused'; lastStop = { kind: 'paused', code: 0 }; break; }
+          } else if (r === RUN_FAULT) { lastStop = { kind: 'fault', code: S.fault.code }; trap(S.fault); }
+          else if (r === RUN_BP) lastStop = { kind: 'break', code: 0 };
+          break;
+        }
+      } catch (e) {
+        inCont = false;
+        if (e instanceof TbUndecidable) { chain.ms += clock() - t0; this._endChain(); lastStop = { kind: 'undecidable', code: 0 }; mem.clearWatchHit(); throw e; }
+        if (!(e instanceof Fault)) { chain.ms += clock() - t0; this._endChain(); failed = e; mem.clearWatchHit(); throw e; }
+        lastStop = { kind: 'fault', code: e.code };
+        trap(e);
+      }
+      inCont = false;
+      if (mtime !== null) { mtime.sync(); mtime.publish(); }
+      if (mem.WHIT !== null) { if (result === 'watch') lastWatch = mem.WHIT; mem.clearWatchHit(); }
+      chain.ms += clock() - t0;
+      if (result === 'paused') return result;
+      this._endChain();
+      return result;
+    },
+    _endChain() {
+      const n = S.insns - chain.i0, ms = chain.ms;
+      stats.insns += n;
+      stats.guestMs += ms;
+      if (n >= LONG_CONT) { stats.longInsns += n; stats.longMs += ms; stats.longEngineMs += stats.engineMs - chain.e0; }
+      chain = null;
+    },
+    step() {
+      live(); runnable('step'); notPaused('step');
+      const t0 = clock(), i0 = S.insns;
+      stats.steps++;
+      lastWatch = null; mem.clearWatchHit();
+      lastStop = { kind: 'break', code: 0 };
+      if (pendingDebug) { pendingDebug = false; return; }
+      const account = () => { stats.insns += S.insns - i0; stats.guestMs += clock() - t0; };
+      if (mtime !== null) mtime.begin();
+      if (S.limit && S.insns + 1 > S.limit) lastStop = limitStop();
+      else try { probeStep(); stepAny(); } catch (e) {          // (an instruction fetched from MMIO: interp.mjs)
+        if (!(e instanceof Fault)) { account(); failed = e; mem.clearWatchHit(); throw e; }
+        lastStop = { kind: 'fault', code: e.code };
+        trap(e);
+      }
+      // a watchpoint hit by the stepped instruction is reported (watchHit), with no other effect (no S.kick)
+      if (mem.WHIT !== null) { if (lastStop.kind === 'break') { lastWatch = mem.WHIT; lastStop = { kind: 'watch', code: 0 }; pendingDebug = true; } mem.clearWatchHit(); }
+      if (mtime !== null) { mtime.sync(); mtime.publish(); }
+      account();
+    },
+    dbgRead(a, n) {
+      live();
+      const out = mem.dbgRead(a, n);
+      if (out === null) throw new RspError('E14');
+      return out;
+    },
+    dbgWrite(a, bytes) { live(); runnable('dbgWrite'); notPaused('dbgWrite'); mem.dbgWrite(a, bytes); },
+    failed() { return failed; },
+    stderrTail(size = 600) { const t = stderrLines.join('\n').trim(); return t.slice(Math.max(0, t.length - size)); },
+
+    // ---- the debug API's machine side (src/debug/). Every hook is off at creation and costs nothing while off.
+    // The last run's end (cont/resume/step/halt): {kind: 'break' (a breakpoint, or a step that ended normally), 'fault',
+    // 'limit' (insn-limit, fault 7), 'paused' (budget), 'watch' (a stopping watchpoint), 'halt' (a paused continue
+    // halted), code: the fault code}.
+    lastStop() { return lastStop; },
+    // The insn limit the machine was made with (0: none): a run ends with 'limit' once insns (register 15) reaches it.
+    insnLimit() { live(); return S.limit; },
+    // Exec trace: fn(pc, op) before each instruction executes. mode 'native': every decoded form runs through the
+    // helper (setForceHelper), the interrupt looks unchanged; 'one-insn': every instruction runs as a one-instruction
+    // TB: the machine must have been created with oneInsn. null: off.
+    setExecTrace(fn, { mode = 'native' } = {}) {
+      live(); notPaused('setExecTrace');
+      if (fn !== null && mode === 'one-insn' && !this.oneInsn) throw new Error("setExecTrace: mode 'one-insn' needs a machine created with oneInsn");
+      if (fn !== null && mode !== 'one-insn' && mode !== 'native') throw new Error(`setExecTrace: mode ${mode}: 'native' or 'one-insn'`);
+      setExecTrace(fn);
+      setForceHelper(fn !== null && mode === 'native' && !this.oneInsn);
+    },
+    // Exec probes: fn(pc) right before the instruction at each pc of pcs runs (interp.mjs setProbes: in a continue or
+    // a single step, at the arrival before its fetch), with nothing of the run changed: no stop, no TB end, no look, no
+    // decode kind, so the untraced run's instructions, interrupt looks and stops are the same. [] or null: off.
+    setProbes(pcs, fn) { live(); notPaused('setProbes'); setProbes(fn === null ? [] : pcs.map((x) => x >>> 0), fn); },
+    // MMIO trace: fn(dir 0/1, addr, value, size, name, cpu 0/-1, err) (mem.mjs). null turns it off.
+    setMmioTrace(fn) { live(); mem.setMmioTrace(fn); },
+    // Interrupt trace: fn(0, irq, level, pc, insns) per presentation, fn(1, level, pc, insns) per acceptance.
+    setIrqTrace(fn) { live(); setIrqTrace(fn); },
+    // Watchpoints: [{id, lo, hi (exclusive), kind: 1 read, 2 write, 3 access, stop}] (per virtual address; [] clears).
+    // A stopping hit inside a continue ends it with 'watch' after the accessing instruction (watchHit()); a logging hit
+    // is appended to the watch log (drainWatchLog(), or onLog(record) when given) and changes nothing else.
+    setWatchpoints(list, { onLog = null } = {}) {
+      live(); notPaused('setWatchpoints');
+      for (const r of list) {
+        if (!(r.lo >= 0 && r.hi <= 2 ** 32 && r.lo < r.hi) || ![1, 2, 3].includes(r.kind)) throw new RangeError(`setWatchpoints: ${JSON.stringify(r)}: lo < hi within 32 bits, kind 1, 2 or 3`);
+      }
+      watchHooks.log = onLog ?? logHit;
+      mem.setWatchpoints(list, watchHooks);
+    },
+    watchHit() { return lastWatch; },
+    // The oldest limit entries (all by default) taken off the log; watchLogState(): {kept, dropped} (dropped: the hits
+    // the cap dropped since the last call, which resets it).
+    drainWatchLog(limit = Infinity) {
+      if (limit >= watchLog.length) { const out = watchLog; watchLog = []; return out; }
+      return watchLog.splice(0, limit);
+    },
+    watchLogState() { const r = { kept: watchLog.length, dropped: watchDropped }; watchDropped = 0; return r; },
+    // Snapshot at a stop (never while a continue is paused, never after a host error): guest memory and the memory
+    // tables (mem.mjs), the CPU, the interpreter's TB-start record, every device (src/debug/snapshot.mjs), the ISC
+    // locks, the stderr lines, the stats and the builtin pcs. Breakpoints, watchpoints and trace hooks are debugger
+    // state and stay as they are; the decode cache is dropped at a restore. A restore also clears a host error that
+    // happened after the snapshot (the whole machine state comes back).
+    snapshot() {
+      live(); notPaused('snapshot');
+      if (failed !== null) throw new HostStopped('snapshot', failed);
+      const cpuS = {};
+      for (const k of Object.keys(S)) if (k !== 'intc') cpuS[k] = S[k];
+      return { gen: myGen, mem: mem.memSnapshot(), R: R.slice(), S: cpuS, interp: interpState(),
+        devices: snapshotDevices(this.devices, [m, ...Object.values(this.devices), rom], mem.buf),
+        cores: cores !== null ? cores.snapshot() : null,
+        isc: isc.slice(), stderrLines: stderrLines.slice(), stderrBase, stats: { ...stats }, builtins: new Set(builtins), pendingDebug };
+    },
+    restore(snap) {
+      live(); notPaused('restore');
+      if (snap.gen !== myGen) throw new Error('restore: a snapshot of another machine');
+      mem.memRestore(snap.mem);
+      R.set(snap.R);
+      for (const [k, v] of Object.entries(snap.S)) S[k] = v;
+      setInterpState(snap.interp);
+      flushDecode();
+      restoreDevices(this.devices, snap.devices);
+      if (cores !== null) cores.restore(snap.cores);
+      isc.set(snap.isc);
+      stderrLines.length = 0; stderrLines.push(...snap.stderrLines); stderrBase = snap.stderrBase;
+      Object.assign(stats, snap.stats);
+      builtins = new Set(snap.builtins);
+      pendingDebug = snap.pendingDebug;
+      failed = null; lastStop = null; lastWatch = null; mem.clearWatchHit();
+    },
+    snapshotBytes(snap) { return snap.mem.data.length + devicesBytes(snap.devices) + 4 * snap.R.length + (snap.cores ? 4 * snap.R.length : 0); },
+    // The CPU's whole context at a stop, for a nested harness run there and back (src/debug/call.mjs at a debug stop):
+    // every CPU word with the ones getRegs leaves out (the flags' undefined bits, the PSW hazard), the run loop's flags
+    // but the interrupt request (the controller's line, which the nested run does not roll back), the interpreter's
+    // TB-start record, a pending debug stop and the last stop. Memory and devices are not in it.
+    cpuContext() {
+      live(); notPaused('cpuContext');
+      if (cores !== null && cores.cur !== 0) throw new Error('cpuContext: must be on core 0');
+      const cpuS = {};
+      for (const k of Object.keys(S)) if (k !== 'intc' && k !== 'irqReq') cpuS[k] = S[k];
+      return { gen: myGen, R: R.slice(), S: cpuS, interp: interpState(), pendingDebug, lastStop, lastWatch };
+    },
+    setCpuContext(c) {
+      live(); runnable('setCpuContext'); notPaused('setCpuContext');
+      if (c.gen !== myGen) throw new Error('setCpuContext: the context of another machine');
+      R.set(c.R);
+      for (const [k, v] of Object.entries(c.S)) S[k] = v;
+      setInterpState(c.interp);
+      pendingDebug = c.pendingDebug; lastStop = c.lastStop; lastWatch = c.lastWatch;
+    },
+  });
+  stats.createMs = clock() - tCreate;
+  for (const fn of ON_MACHINE.slice()) fn(m);
+  return m;
+}

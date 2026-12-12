@@ -1,0 +1,777 @@
+// CPU 3's MDET_DL, the subject network's control code, run natively on the lab CPU with S-DML for the engine
+// (docs/om1-subject-spec.md 5.3 to 5.7, step C's parts; src/fw/models.mjs mdet has the firmware's side with its
+// evidence, src/dev/dml.mjs the engine's model).
+//
+// With CPU 3 native (--cpu3 auto on E143, the default since 2026-12-02; cpu3.mjs) MDET's tasks run on core 3 instead
+// (install_native, H-CPU3MDET; docs/hle-gaps/4.6.md 4.6.15): what follows about the lab CPU, S-MDETDL and S-CPU3 is the
+// --cpu3 stand-in path; S-TAKEMDET, S-DML, S-LEARNDATA, H-FCSAF and H-MDETINIT serve both.
+//
+// On the camera, TAKE (CPU 0) starts subject detection with mdet_dl_start(kind), changes the kind with
+// mdet_dl_change_mode and take_mov offers each live-view YC frame with mdet_dl_offer_yc_data; each call posts a
+// request to CPU 3 (sys_callrequest, ring [3][0]), whose MDET_DL_REQ task takes it: START and CHANGE_MODE wake
+// MDET_DL_LDL to load the kind's learning data, OFFER_YC_DATA builds the DML's register images, starts the engine,
+// waits for its IRQ 285 (dml_start_callback sets the flag the wait is on), reads the engine's records back, filters and
+// stabilises them into up to 8 subjects and hands those to LAF. The lab has one CPU (ARCHITECTURE.md C02); here that
+// code runs on it, natively, at the seams below.
+//
+//   S-TAKEMDET  TAKE's and take_mov's requests, which do not run in the lab (TAKE_MOV is dormant): at MDET's first
+//               request TAKE's registration of its LAF status-change callback (mdet.status_cb), as TAKE's start makes
+//               it before it starts MDET; without it the status callback posts through an empty record, a deferred
+//               call of address 0 (X: the trap at pc 0x16, spec 5.7); then, while the camera's
+//               subject-detection setting names a kind (1..5) and S-SCENE's live view shows the live scene (subject.mjs
+//               live(), the conditions S-SUBJECT had), mdet_dl_start(kind) once, mdet_dl_change_mode(kind) at a change
+//               of kind, and one mdet_dl_offer_yc_data per 1/15 s of lab time (S-SCENE's frame step) with the record
+//               {frame number, buffer id, 640, 480, still (movie flag 0), no digital zoom (100 %), DISP_FRAME's aspect
+//               code}, its other fields 0; at OFF, mdet_dl_end. Each runs natively on the lab task. LAF derives the
+//               frame getter's aspect pair from the offer's aspect code (src/fw/models.mjs mdet), so the frames
+//               DISP_FRAME draws follow the aspect TAKE offers (X). With MDET started and the live scene shown,
+//               S-TAKEFRAME's frame mode has the subject bit (camapp.mjs take_subject_frames). The buffer id names a
+//               640 x 480 YC buffer (Y plane, then C plane: 614,400 bytes) the stand-in takes from S-HEAP once; the YC
+//               buffer manager's calls for that id (lock, address, release) are answered for it (the id's bank is one
+//               the manager refuses natively, so it names no buffer of the firmware's), others run natively. The buffer
+//               is not written: nothing reads its pixels (S-DML does not run the network). That TAKE offers every frame
+//               step and the frame's size are I (take_mov's YC frame is not read, spec 4.2). TAKE's message 81, which
+//               TAKE's callback posts at a change of LAF's tracking status, stays in TAKE's queue: take_serve, which
+//               hands it on as TAKE's handler would (take_mov's LAF mode, TAKE_MOV's start, LAF's end), runs only in a
+//               test (spec 5.9: LAF started without the chase requests TAKE_MOV's frame events would bring writes no
+//               frame table).
+//               On TAKE's native route (--take native, camapp.mjs take_native; docs/hle-gaps/4.1.md 4.1.32) TAKE_FUNC
+//               runs and makes TAKE's part itself (X): its start has registered the status-change callback before
+//               any MDET request (the record holds take), it calls mdet_dl_start(kind) (0x506da363) at the setting's
+//               change to a kind, mdet_dl_change_mode (0x503a48d5) and mdet_dl_end (0x503a43b8), and its own
+//               frame-mode request sets the subject bit (0x5039f629: 0x95 after the start, 0x84 after the end). There
+//               S-TAKEMDET narrows to take_mov's part: the lab observes TAKE's requests at their entries (the kind
+//               the offers use), installs MDET at the tick after TAKE's first one (TAKE waits for MDET's answer
+//               meanwhile; its post's IRQ 324 work on core 3 has queued the request for MDET_DL_REQ, which takes it
+//               once started) and makes the offers alone, while MDET's request slot is free and LAF is started;
+//               neither the callback's registration, the three requests nor S-TAKEFRAME's subject bit. Made too,
+//               the lab's mdet_dl_start after TAKE's waited forever for MDET's answer on the CPU 0 flag 0x10a (bit
+//               value 8), which TAKE's wait had taken and cleared; core 3 answered once (X: one cpu_conn to 0x10a;
+//               why MDET_DL_REQ gives a second START no answer is not read) and the session stopped with "all tasks
+//               blocked"; the mutant takemdet-requests keeps them.
+//               take_mov's LAF mode is held off there too: TAKE_FUNC takes message 81 natively, and its handler
+//               (X: from 0x5039e951) and any rebuild of TAKE's live-view mode after a setting's change (X: SET 269)
+//               hand take_mov's mode setter the tracking source's bit 0x400 (0x480 under 0x7f8), whose rise starts
+//               LAF's chase through TAKE_MOV; without the chase cycle's frame events (above) MDET's frames then stop
+//               (X: the table writer's runs stop, no frame drawn after the aspect's change). So TAKE's calls of the
+//               setter go on natively with the tracking sources' bits (take.laf_sources) cleared, the rest of the
+//               mode as TAKE gives it (the mutant takemdet-laf lets them through); take_serve, a test's, sets them as
+//               before
+//   S-MDETDL    CPU 3's MDET tasks on the lab CPU: MDET_DL_REQ and MDET_DL_LDL as below, and MDET_E_SEND_CPU3 and
+//               MDET_CALC_MAIN_CPU3 when S-CPU3 serves one of LAF's event setters (mdet.events): the setter runs in
+//               interrupt context and sets MDET_E_SEND's flag, whose turn forwards the event to MDET_CALC_MAIN's queue
+//               (kept by the lab like the flags: OlyQeWr / OlyQeRd on its id, 16-byte messages in order), whose turn
+//               runs the event's LAF handler; a read of the empty queue ends that turn; and MDET_PDT_CPU3 and
+//               MDET_TRC_CPU3, LAF's PDT and TRC sides, when S-CPU3 serves their dispatch (mdet.posts), whose flag
+//               (0x300a's, 0x300b's) the lab keeps like the others. No lab session posts a LAF event of its own: LAF's
+//               chase cycle, whose end-frame event runs the main-subject trace (spec U9), needs take_mov's LAF
+//               parameters and chase requests (spec 5.8). MDET's code runs with the core register (0x8050) at 0, so
+//               the firmware's tests for core 3 post to ring [3][0] what CPU 3 would call directly (the EMS2 clear),
+//               which S-CPU3 serves after the turn (I). PDT's and TRC's run with it at 3 (as_core): their message
+//               queues refuse another core (mdet_util_q_cpu_check 0x50855ce5, X: error 8 with 0), and the deferred
+//               calls their drivers' interfaces post land on CPU 3's ring, which the lab then runs through CPU 3's IRQ
+//               53 handler; a post from CPU 3 through an IPI ring has no server and stops the session. A turn's wait
+//               on the flag 0x300f (mdet_laf_stop_trc_pdt's, for PDT's and TRC's ends) serves CPU 3's ring at once,
+//               the dispatched tasks' turns nested on a stack of their own (nested_wait, one level); a CPU 0 wait for
+//               LAF's answer (mdet_laf_end's) is preceded by the same service (S-CPU3).
+//               The poster's return path (its interrupt mask restored) serves
+//               ring [3][0] at once, through S-CPU3 (camapp.mjs drain_cpu3), as CPU 3's IRQ 324 would take the post:
+//               MDET's function runs natively in interrupt context with the request slot, then each MDET_DL task whose
+//               flag it set runs a turn: its body, natively, from its entry on a harness stack of its own, until it
+//               waits for its flag with the flag clear, where the turn ends (as the task would block there). CPU 3's
+//               event flags MDET_DL uses (the four flag words of mdet.flags, 0x3003..0x3006) are kept by the lab: the
+//               kernel's object calls (OlyEvSt, iOlyEvSt, OlyEvWt, OlyEvCl) on their ids set, wait for and clear them
+//               (uITRON's semantics: OR in, wait OR / AND, clear ANDs); CPU 3's kernel does not run, and natively each
+//               would be a cross-core call (the ids' core bits differ from the lab task's; mdet's comment). A wait that
+//               the flag does not satisfy is an error unless it ends a turn or is the offer's wait for the engine
+//               (dml_done): there the deferred call dml_start posted (mdet.deferred, IRQ 53) is taken first, which
+//               starts the engine through the driver, then the lab clock runs to S-DML's completion and its IRQ 285 is
+//               delivered (a lab-delivered source, as the VSC's: the handler the firmware attached runs in interrupt
+//               context), whose callback sets the flag. Requests then complete before the CPU 0 call returns: CPU 3
+//               works in zero lab time apart from the engine's run (I). DISP_FRAME's posts made meanwhile (UP_FACE from
+//               MDET's own code, after it writes the frame table) wait for S-CPU3's next drain outside the call: a
+//               DISP_FRAME turn is a harness call of its own, which inside the poster's return path would reuse that
+//               call's stack (camapp.mjs drain_cpu3, nested). S-TAKEMDET drains them as each call returns, so an offer
+//               makes one DISP_FRAME turn at once (as CPU 3's DISP_FRAME task would take its flag, I); left to the next
+//               tick's drain, the frame drawn lagged the table by an offer (X)
+//   S-DML       (src/dev/dml.mjs; here its output) the records each run of the engine writes: S-SCENE's subjects of the
+//               offer's kind at the offer's scene time, every one of them, in MDET's 640 x 480 frame (subject.mjs
+//               frames(), S-SUBJECT's placement: S-SCENE's box on the panel taken back through DISP_FRAME's transform),
+//               each a body record of class 0 (group g = 0 of classes 3g, 3g + 1, 3g + 2: the scene's subjects carry no
+//               sub-kind, and no string names the groups, I), and each part S-SCENE names for it (the racer's helmet) a
+//               record at the part's own box in class 3g + 2 (PART below, I), all with the score 0x0e00 (223 after
+//               MDET's scaling, above the stabilisation's thresholds), centre and size made even (spec 5.2.1). MDET's
+//               own stabilisation then reports a box from its seventh run on (6 hits to register; X, spec 5.4), and its
+//               combination pairs each part with the body whose box it overlaps (spec 5.6, X)
+//   S-LEARNDATA the learning data's copy: learning_data_load's read of the kind's item of group 0x800f to its
+//               destination (mdet.learning: 9,383,936 bytes) is answered with the record {address, size} the reader
+//               returns, and nothing is copied: the large-data block is not in the lab, the destination's 0x9xxxxxxx
+//               window is not mapped (spec 5 U6), and S-DML does not read the weights. Other groups' reads run
+//               natively
+//   H-FCSAF     at MDET's first request, three steps of the AF library's init natively (mdet.fcs): the AF target
+//               record from the camera's AF target settings and the info record CPU 3's FCS call fills for LAF, whose
+//               pointer was 0 (spec 5.7); LAF's AF area is then the AF target's cells in the AF grid
+//   H-MDETINIT  then the boot chain's MDET steps natively (mdet.init): MDET's message queues and the PDT and TRC
+//               drivers' inits, which attach IRQs 279 and 278 on CPU 3 and open and close the unit (S-PDT,
+//               src/dev/pdt.mjs; spec 5.8). No camera flow the lab runs starts either engine: their runs serve LAF's
+//               chase cycle (TRC) and the AF library's IP information (PDT), neither of which a session reaches
+// What follows the engine's records runs natively: get_dml_result, judge_dml_result, the stabilisation, the
+// combination, set_subject_detect_result (mdet.result) and LAF, which fills the frame table's inputs with MDET's
+// subjects (X, spec 5.4), writes the getter's aspect pair, marks a subject that overlaps the AF area its main-subject
+// candidate and sets its tracking status (X, spec 5.7), writes the frame table (mdet.table_writer: a list record per
+// body, X, spec 5.6; none at an offer that changes the tracking status) and posts UP_FACE after each offer; DISP_FRAME
+// draws that table (X, spec 5.5). The table's main and part records stay empty: the state that fills them is set by
+// LAF's main-subject trace at its end-frame event (spec U9, 5.7), which only LAF's chase cycle posts (spec 5.8).
+// S-SUBJECT does not run on such a body: its writes are for one where MDET_DL does not run natively (subject.mjs).
+import { FirmwareError, disasm, runtime, where, ISR_SP, ISR_CALLER, HEAP_END, CORE_INDEX } from './hle.mjs';
+import * as K from './kernel.mjs';
+import { RTOS } from './rtos.mjs';
+import { HANDLER_TABLE } from './irq.mjs';
+import { TASK_STACKS, TASK_CALLERS, EXPECTED_ERRLOG } from './display.mjs';
+import { packRegs } from './sim.mjs';
+import { pack } from '../util/bytes.mjs';
+import { KINDS } from './subject.mjs';
+import { hex8 as h8 } from '../util/hex.mjs';
+
+class MdetError extends FirmwareError {}
+class TurnDone extends Error {}
+
+const rtosAt = (name) => [...RTOS].find(([, n]) => n === name)[0];
+const OLY = { set: rtosAt('OlyEvSt'), iset: rtosAt('iOlyEvSt'), wait: rtosAt('OlyEvWt'), clear: rtosAt('OlyEvCl'),
+  qrd: rtosAt('OlyQeRd'), qwr: rtosAt('OlyQeWr') };
+// OlyQeRd's / OlyQeWr's timeout that waits without limit, the only one the MDET tasks use (D: 0x50800b28, 0x5080367c)
+const TMO_FOREVER = -1;
+// uITRON's polling timeout and its answer on an empty queue (X: OlyQeRd on TAKE's queue, empty, returns -2)
+const TMO_POLL = 0, E_TMOUT = -2;
+// uITRON's wait modes (OlyEvWt's a1): TWF_ANDW, TWF_ORW
+const TWF_ANDW = 0, TWF_ORW = 1;
+// S-MDETDL's task stack and trampoline: the lab's scratch below the display runs' third stack (each 0x30000 bytes), and
+// the slot after their trampolines (display.mjs TASK_STACKS, TASK_CALLERS)
+const STACK_SIZE = 0x30000, CPU3_STACK = TASK_STACKS[2] - STACK_SIZE, CPU3_CALLER = TASK_CALLERS[2] + 0x40;
+// a nested turn's (a turn run while another waits for it, nested_wait below): the 48 KiB of lab scratch below that
+// stack, above the harness's records at 0xa2021000..0xa2023fff (sim.mjs LAND, OUT, STRUCT), and the trampoline slot
+// after the first turn's
+const NESTED_STACK = CPU3_STACK - STACK_SIZE, NESTED_CALLER = CPU3_CALLER + 0x10;
+// the stub calls a request, a turn or a serve may take
+const LIMIT = 2000000;
+// S-TAKEMDET's YC frame: 640 x 480, a Y plane then a C plane (dml_set_control_reg's +307200, spec 5.2), 128-byte
+// aligned (the engine's input address registers hold (address >> 7) << 3); its buffer id: bank 0x77, element 1 (the
+// manager refuses banks of 119 and up)
+const YC_W = 640, YC_H = 480, YC_BYTES = 2 * YC_W * YC_H, YC_ALIGN = 128, YC_ID = 0x7701;
+const STILL = 0, NO_ZOOM = 100;
+// S-TAKEMDET's pace: an offer per 1/15 s of lab time, S-SCENE's frame step (play.mjs SCENE_STEP_NS), still scene or
+// moving (I: take_mov offers each live-view frame; the lab's live view moves at that step)
+export const OFFER_NS = 1e9 / 15;
+// S-DML's records: the group (0: the scene's subjects carry no sub-kind) and the score (Q12; spec 5.2.1 asks
+// 0x0d00..0x1000); the 10-bit centre's bounds (the clamp at 639 / 479, spec 5.2). PART: the class within the group,
+// 3g + PART, of each part S-SCENE names (scene.mjs SUBJECTS): the helmet is part 2, the larger of the two parts, into
+// which MDET pairs part 1 and which it offers alone before part 1 (I from judge_comb's order and calc_offer_data's,
+// spec 5.6; no string names a part). AIRPLANE: the kind whose network writes classes 7 and 8 the other way round
+// (change_parts_data swaps them, D: spec 5.2)
+const GROUP = 0, SCORE = 0x0E00, MAX_X = 639, MAX_Y = 479;
+const PART = { helmet: 2 }, AIRPLANE = 2;
+
+export class MdetDl {
+  // session: the PlaySession; camapp: its CamApp (S-CPU3's drain, S-SUBJECT's setting and conditions); f: the model's
+  // mdet facts (src/fw/models.mjs)
+  constructor(session, camapp, f) {
+    this.s = session; this.camapp = camapp; this.f = f;
+    this.installed = false;
+    this.kind = null;          // S-TAKEMDET: the kind MDET was started with or changed to, null before a start / after END
+    this.step = null;          // the offer step (OFFER_NS) last offered
+    this.requests = [];        // [api name, kind or frame] of every request made
+    this.offers = 0;
+    this.flags = new Map();    // S-MDETDL: CPU 3's flags by id -> pattern
+    this.tasks = [];           // [{name, entry, id, bit}]
+    this.turns = new Map();    // task name -> turns run
+    this.turn = null;          // the task whose turn runs (the innermost)
+    this.waiting = null;       // the task whose turn waits for a nested one (nested_wait), else null
+    this.nested = 0;           // nested turns run
+    this.serves = 0;           // ring [3][0] posts served
+    this.irqs = 0;             // IRQ 285 deliveries (the handler's entries)
+    this.callbacks = 0;        // dml_start_callback's entries
+    this.deferred = 0;         // the deferred call's IRQ taken in the engine waits
+    this.deferred3 = 0;        // CPU 3's deferred-call IRQ runs (as_core)
+    this.loads = [];           // S-LEARNDATA: the items answered
+    this.yc = null;            // S-TAKEMDET's YC buffer address
+    this.boxes = [];           // S-DML: the bodies' boxes of the last offer's records (MDET's frame)
+    this.parts = [];           // S-DML: per body, its parts' boxes {name: box} in the last offer's records
+    this.offer_t = null;       // the scene time (s) of the last offer's records
+    this.table_writes = 0;     // runs of MDET's frame table writer (mdet.table_writer), observed
+    this.queues = new Map();   // S-MDETDL: CPU 3's message queues MDET_CALC_MAIN reads, by id -> [message bytes]
+    this.events = [];          // S-CPU3's MDET event posts served: [function, argument]
+    this.counts = {};          // observed entries of LAF's frame steps (mdet.laf.observe): name -> runs
+    this.laf_waits = 0;        // S-CPU3: CPU 0 waits for LAF's answer preceded by a drain
+    this.take_msgs = [];       // TAKE's messages 81 served (take_serve): [tracking-source bits, take_mov's LAF mode]
+    this.native = false;       // --cpu3 native: MDET's tasks on core 3 (install_native)
+    this.mdet_tids = [];       // H-CPU3MDET: [name, task id]
+    // TAKE's native route: TAKE_FUNC makes the start, change of kind and end (watch_take), S-TAKEMDET the offers alone
+    // (the mutant takemdet-requests: S-TAKEMDET's own requests as well, the double start that hangs)
+    this.take_native = !!camapp.take_native && session.opts.mutant !== 'takemdet-requests';
+    this.take_seen = 0;        // TAKE's own requests observed (watch_take)
+    this.laf_held = 0;         // TAKE's native route: TAKE's mode settings whose tracking-source bits were cleared
+    this.serving = false;      // take_serve's own mode setting (not held)
+  }
+  // TAKE's native route: TAKE's requests observed at the API's entries on CPU 0 (TAKE_FUNC's calls, X), each recorded
+  // as S-TAKEMDET's were, with the kind the offers use; installed with the TAKE probe, before TAKE's first request
+  watch_take() {
+    if (!this.take_native) return;
+    const lab = this.lab();
+    for (const name of ['start', 'change_mode', 'end']) {
+      lab.observe(this.f.api[name], (l, r) => {
+        const kind = r.d0 & 0xFF;
+        this.requests.push([name, kind]);
+        this.take_seen += 1;
+        if (name === 'end') { this.kind = null; this.step = null; } else this.kind = kind;
+        this.log('takemdet', `TAKE's ${name}(${kind}${kind ? `, ${KINDS[kind]}` : ''}) from ${where(r.mdr)}`);
+      }, `obs-take-mdet-${name}`);
+    }
+    const T = this.f.take;
+    if (this.s.opts.mutant === 'takemdet-laf') return;
+    lab.hook(T.mode_set, (h, r) => {
+      const bits = (r.d0 & r.d1 & T.laf_sources) >>> 0;
+      if (!this.serving && bits) {
+        this.laf_held += 1;
+        this.log('takemdet', `take_mov's mode ${h8(r.d0)} under ${h8(r.d1)} from ${where(r.mdr)}: tracking-source bits ${h8(bits)} held off`);
+        lab.sim.set_registers({ ...r, d0: (r.d0 & ~T.laf_sources) >>> 0, fault: 0 });
+      }
+      lab.passthrough(r);
+    }, 'S-TAKEMDET LAF mode');
+  }
+  get used() { return this.requests.length > 0; }
+  lab() { return this.s.lab; }
+  u16(a) { const b = this.lab().sim.read(a, 2); return b[0] | b[1] << 8; }
+  log(kind, what) { this.camapp.log.push([kind, what]); }
+  // The hooks, at MDET's first request (a session that never turns subject detection on runs as before)
+  install() {
+    if (this.s.cpu3) { this.install_native(); return; }                            // --cpu3 native: on core 3
+    const lab = this.lab(), f = this.f;
+    this.ids = new Set(f.flags.map((w) => this.u16(w)));
+    for (const id of this.ids) if ((id & 0x3000) !== 0x3000) throw new MdetError(`S-MDETDL: flag id ${h8(id)} is not a CPU 3 object`);
+    for (const id of this.ids) this.flags.set(id, 0);
+    this.tasks = f.tasks.map((t) => (t.queue ? { name: t.name, entry: t.entry, queue: this.u16(t.queue) } : { name: t.name, entry: t.entry, id: this.u16(t.flag), bit: t.bit, core3: !!t.core3 }));
+    this.core3_fns = new Set(Object.values(f.posts));
+    for (const t of this.tasks.filter((x) => x.queue !== undefined)) {
+      if ((t.queue & 0x3000) !== 0x3000) throw new MdetError(`S-MDETDL: queue id ${h8(t.queue)} of ${t.name} is not a CPU 3 object`);
+      this.queues.set(t.queue, []);
+    }
+    this.dml_done = [this.u16(f.dml_done[0]), f.dml_done[1]];
+    this.nested_flag = this.u16(f.nested_wait);
+    this.dml = lab.sim.m.devices.dml;
+    if (!this.dml) throw new MdetError('S-MDETDL: the machine has no DML engine (src/fw/board.mjs dml)');
+    this.pdt = lab.sim.m.devices.pdt;
+    if (!this.pdt) throw new MdetError('S-MDETDL: the machine has no PDT / TRC unit (src/fw/board.mjs pdt)');
+    // S-MDETDL: the kernel's flag calls on CPU 3's flags
+    const mine = (r) => this.ids.has(r.d0 & 0xFFFF);
+    lab.wrap(OLY.set, (prev) => (h, r) => (mine(r) ? this.set_flag(h, r) : prev(h, r)));
+    lab.wrap(OLY.iset, (prev) => (h, r) => (mine(r) ? this.set_flag(h, r) : prev(h, r)));
+    lab.wrap(OLY.clear, (prev) => (h, r) => (mine(r) ? this.clear_flag(h, r) : prev(h, r)));
+    lab.wrap(OLY.wait, (prev) => (h, r) => (mine(r) ? this.wait_flag(h, r) : prev(h, r)));
+    // S-CPU3: a CPU 0 wait for LAF's answer (mdet_laf_end's, take.laf_wait) is preceded by the service of CPU 3's ring,
+    // where its request waits (nested: the waiting call's stack stays; DISP_FRAME's posts wait for the next drain)
+    const lafWait = this.u16(f.take.laf_wait);
+    lab.wrap(OLY.wait, (prev) => (h, r) => {
+      if ((r.d0 & 0xFFFF) !== lafWait || this.turn) return prev(h, r);
+      const saved = { ...r };
+      this.camapp.drain_cpu3(true);
+      this.laf_waits += 1;
+      if (lab.sim.packet('G' + packRegs(saved)) !== 'OK') throw new MdetError('S-CPU3: registers not restored after the drain before LAF\'s answer');
+      return prev(h, saved);
+    });
+    // S-MDETDL: the kernel's queue calls on MDET_CALC_MAIN's queue
+    const myq = (r) => this.queues.has(r.d0 & 0xFFFF);
+    lab.wrap(OLY.qwr, (prev) => (h, r) => (myq(r) ? this.queue_write(h, r) : prev(h, r)));
+    lab.wrap(OLY.qrd, (prev) => (h, r) => (myq(r) ? this.queue_read(h, r) : prev(h, r)));
+    // S-MDETDL: the poster's return path serves the ring (S-CPU3)
+    lab.hook(f.post.done, (h, r) => {
+      const saved = { ...r };
+      this.camapp.drain_cpu3(true);
+      if (lab.sim.packet('G' + packRegs(saved)) !== 'OK') throw new MdetError('S-MDETDL: registers not restored after the post');
+      lab.passthrough(saved);
+    }, 'S-MDETDL post');
+    lab.hook(f.post.busy, (h, r) => { throw new MdetError(`S-MDETDL: MDET's request slot is busy at a post from ${where(r.mdr)}: its retry timer is not modelled`); }, 'S-MDETDL busy');
+    // S-DML: IRQ 285 as a lab-delivered source; the handler and the callback observed (counts)
+    lab.kernel.add_source(this.dml.cfg.irq, () => this.dml.pending());
+    lab.observe(f.dml.irq_handler, () => { this.irqs += 1; }, 'obs-dml-irq');
+    lab.observe(f.dml.callback, () => { this.callbacks += 1; }, 'obs-dml-callback');
+    lab.observe(f.table_writer, () => { this.table_writes += 1; }, 'obs-mdet-table');
+    for (const [name, at] of Object.entries(f.laf.observe)) lab.observe(at, () => { this.counts[name] = (this.counts[name] ?? 0) + 1; }, `obs-mdet-${name}`);
+    // S-LEARNDATA
+    lab.hook(f.learning.read, (h, r) => this.learning_read(h, r), 'S-LEARNDATA');
+    // S-TAKEMDET: the YC buffer
+    this.yc = this.heap_block(YC_BYTES, YC_ALIGN);
+    const yc = (answer) => (h, r) => ((r.d0 & 0xFFFF) === YC_ID ? h.finish(r, { d0: answer() }) : lab.passthrough(r));
+    lab.hook(f.yc.lock, yc(() => 0), 'S-TAKEMDET lock');
+    lab.hook(f.yc.address, yc(() => this.yc), 'S-TAKEMDET address');
+    lab.hook(f.yc.release, yc(() => 0), 'S-TAKEMDET release');
+    this.installed = true;
+    this.fcs_init();                                                                 // H-FCSAF
+    this.mdet_init();                                                                // H-MDETINIT
+    this.take_init();                                                                // S-TAKEMDET
+    this.log('mdet', `installed: CPU 3 flags ${[...this.ids].map(h8).join(', ')}, queue ${[...this.queues.keys()].map(h8).join(', ')}, the YC buffer ${h8(this.yc)}`);
+  }
+  // --cpu3 native (cpu3.mjs, docs/hle-gaps/4.6.md 4.6.15): MDET's tasks on core 3. H-FCSAF, H-MDETINIT and TAKE's
+  // callback as above on CPU 0, then MDET's six tasks started through the boot stage's OlyTaSt sites (H-CPU3MDET), each
+  // to its first wait on core 3. From then on S-TAKEMDET's requests post to ring [3][0] as on the camera and core 3's
+  // IRQ 324 takes them: MDET's function, its tasks, their flags and queue, the engine's deferred start (IRQ 53 on bank
+  // 3), the engine's IRQ 285 (attached on core 3 by MDET's lazy init, so bank 3 presents it) and LAF's events all run
+  // natively on core 3, with lab time moving between them. S-MDETDL, S-CPU3's MDET service, the lab-kept flags and
+  // queue and the nested turns are not used. Core 3's stops: S-LEARNDATA's answer, the YC buffer manager's answers for
+  // S-TAKEMDET's id, and the counting observers of the engine's IRQ handler and callback, MDET's table writer and LAF's
+  // steps; the lock, which the CPU 0 offer makes, stays CPU 0's hook
+  install_native() {
+    const lab = this.lab(), f = this.f, c3 = this.s.cpu3;
+    this.native = true;
+    this.ids = new Set(f.flags.map((w) => this.u16(w)));
+    for (const id of this.ids) if ((id & 0x3000) !== 0x3000) throw new MdetError(`H-CPU3MDET: flag id ${h8(id)} is not a CPU 3 object`);
+    this.dml = lab.sim.m.devices.dml;
+    if (!this.dml) throw new MdetError('H-CPU3MDET: the machine has no DML engine (src/fw/board.mjs dml)');
+    this.pdt = lab.sim.m.devices.pdt;
+    if (!this.pdt) throw new MdetError('H-CPU3MDET: the machine has no PDT / TRC unit (src/fw/board.mjs pdt)');
+    lab.hook(f.post.busy, (h, r) => { throw new MdetError(`S-TAKEMDET: MDET's request slot is busy at a post from ${where(r.mdr)}: its retry timer is not modelled`); }, 'S-TAKEMDET busy');
+    this.yc = this.heap_block(YC_BYTES, YC_ALIGN);
+    this.learn_rec = this.heap_block(8, 4);
+    lab.sim.write(this.learn_rec, pack('<II', f.learning.dest, f.learning.size));
+    const yc = (answer) => (h, r) => ((r.d0 & 0xFFFF) === YC_ID ? h.finish(r, { d0: answer() }) : lab.passthrough(r));
+    lab.hook(f.yc.lock, yc(() => 0), 'S-TAKEMDET lock');
+    const count = (fn) => () => { fn(); return 'step'; };
+    const yc3 = (answer) => (api) => ((api.R[0] & 0xFFFF) === YC_ID ? c3.finish(api, answer()) : 'step');
+    c3.add_stops([
+      [runtime(f.dml.irq_handler), 'obs-dml-irq', count(() => { this.irqs += 1; })],
+      [runtime(f.dml.callback), 'obs-dml-callback', count(() => { this.callbacks += 1; })],
+      [runtime(f.table_writer), 'obs-mdet-table', count(() => { this.table_writes += 1; })],
+      ...Object.entries(f.laf.observe).map(([name, at]) => [runtime(at), `obs-mdet-${name}`, count(() => { this.counts[name] = (this.counts[name] ?? 0) + 1; })]),
+      [runtime(f.learning.read), 'S-LEARNDATA', (api) => this.learning_read3(api)],
+      [runtime(f.yc.address), 'S-TAKEMDET address', yc3(() => this.yc)],
+      [runtime(f.yc.release), 'S-TAKEMDET release', yc3(() => 0)]]);
+    this.installed = true;
+    this.fcs_init();                                                                 // H-FCSAF
+    this.mdet_init();                                                                // H-MDETINIT
+    this.take_init();                                                                // S-TAKEMDET
+    this.mdet_tids = c3.start_mdet();                                                // H-CPU3MDET
+    this.log('mdet', `installed on core 3: ${this.mdet_tids.map(([n, id]) => `${n} ${h8(id)}`).join(', ')}, the YC buffer ${h8(this.yc)}`);
+  }
+  // S-LEARNDATA on core 3 (as learning_read): the reader's record {address, size} in a0, nothing copied
+  learning_read3(api) {
+    const R = api.R, L = this.f.learning;
+    if ((R[0] & 0xFFFF) !== L.group) return 'step';
+    const item = R[1] & 0xFFFF;
+    if ((R[4] >>> 0) !== L.dest || item >= Object.keys(KINDS).length) {
+      return api.park(`S-LEARNDATA: read of group ${h8(L.group)} item ${item} to ${h8(R[4])} on core 3 from ${h8(disasm(R[11] >>> 0))}: not learning_data_load's`);
+    }
+    this.loads.push(item);
+    this.log('learndata', `item ${item} (${KINDS[item + 1]}): ${L.size} bytes to ${h8(L.dest)} answered on core 3, not copied`);
+    R[4] = this.learn_rec | 0;
+    return this.s.cpu3.finish(api);
+  }
+  // H-FCSAF: the AF library's init steps that give LAF's FCS call its record (src/fw/models.mjs mdet.fcs), natively
+  // and in the init's order; any error log they make stops the session
+  fcs_init() {
+    const lab = this.lab(), e0 = lab.kernel.errors.length;
+    for (const fn of this.f.fcs.init) lab.call(fn, null, null, null, LIMIT);
+    this.errlog_check(e0, 'H-FCSAF', 'H-FCSAF');
+    this.s.settle('H-FCSAF');
+    this.log('fcsaf', `AF library init steps ${this.f.fcs.init.map(h8).join(', ')}: the AF target record ${[...this.lab().sim.read(this.f.fcs.target, 8)].join(' ')}`);
+  }
+  // H-MDETINIT: the boot chain's MDET steps after the DML driver's (src/fw/models.mjs mdet.init), natively and in its
+  // order: MDET's message queues, then the PDT and the TRC drivers' inits (each attaches its IRQ on CPU 3 and opens and
+  // closes its engine, S-PDT); any error log they make stops the session
+  mdet_init() {
+    const lab = this.lab(), e0 = lab.kernel.errors.length;
+    for (const fn of this.f.init) lab.call(fn, null, null, null, LIMIT);
+    this.errlog_check(e0, 'H-MDETINIT', 'H-MDETINIT');
+    this.s.settle('H-MDETINIT');
+    const h3 = (irq) => h8(lab.sim.u32(this.f.cpu3_handlers + 4 * irq));
+    this.log('mdetinit', `${this.f.init.map(h8).join(', ')}: CPU 3's handlers of IRQs ${Object.values(this.pdt.cfg.irqs).map((q) => `${q} ${h3(q)}`).join(', ')}`);
+  }
+  // S-TAKEMDET: TAKE's registration of its LAF status-change callback, as TAKE's start does before it starts MDET
+  // (src/fw/models.mjs mdet.status_cb), natively
+  take_init() {
+    const lab = this.lab(), cb = this.f.status_cb, e0 = lab.kernel.errors.length;
+    if (this.take_native) {
+      // TAKE's native route: TAKE's start registered it (X); its absence would be a route that did not run that start
+      const got = lab.sim.u32(cb.record);
+      if (got !== runtime(cb.take)) throw new MdetError(`S-TAKEMDET: on TAKE's native route the status-change callback ${h8(cb.record)} holds ${h8(got)}, not TAKE's ${h8(runtime(cb.take))}`);
+      this.log('takemdet', `status-change callback ${h8(cb.take)} registered by TAKE's start`);
+      return;
+    }
+    lab.call(cb.set, { a0: runtime(cb.take) }, null, null, LIMIT);
+    this.errlog_check(e0, 'set_status_change_callback', 'S-TAKEMDET');
+    this.s.settle('S-TAKEMDET callback');
+    this.log('takemdet', `status-change callback ${h8(cb.take)} registered`);
+  }
+  // A block from S-HEAP's memory, kept for the session (aligned up; S-HEAP's bump, as its malloc takes new blocks)
+  heap_block(size, align) {
+    const lab = this.lab(), a = Math.ceil(lab.heap / align) * align;
+    if (a + size > HEAP_END) throw new MdetError(`S-TAKEMDET: S-HEAP has no ${size} bytes left for the YC buffer (at ${h8(lab.heap)})`);
+    lab.heap = a + size;
+    lab.heap_sizes.set(a, size);
+    return a;
+  }
+  // ---- S-MDETDL: CPU 3's flags
+  set_flag(h, r) {
+    const id = r.d0 & 0xFFFF;
+    this.flags.set(id, (this.flags.get(id) | r.d1) >>> 0);
+    h.finish(r, { d0: 0 });
+  }
+  clear_flag(h, r) {
+    const id = r.d0 & 0xFFFF;
+    this.flags.set(id, (this.flags.get(id) & r.d1) >>> 0);
+    h.finish(r, { d0: 0 });
+  }
+  // ---- S-MDETDL: CPU 3's queue (OlyQeWr / OlyQeRd: d0 the id, d1 the timeout, a0 a descriptor {address, size}); a
+  // message is kept as its bytes, in order; a read on an empty queue ends the turn of the queue's own task and is an
+  // error anywhere else
+  queue_write(h, r) {
+    const lab = this.lab(), id = r.d0 & 0xFFFF, [at, size] = [lab.sim.u32(r.a0), lab.sim.u32(r.a0 + 4)];
+    if ((r.d1 | 0) !== TMO_FOREVER || size !== this.f.queue_message) {
+      throw new MdetError(`S-MDETDL: OlyQeWr on queue ${h8(id)} with timeout ${r.d1 | 0} and ${size} bytes from ${where(r.mdr)}: not modelled`);
+    }
+    this.queues.get(id).push(lab.sim.read(at, size).slice());
+    h.finish(r, { d0: 0 });
+  }
+  queue_read(h, r) {
+    const lab = this.lab(), id = r.d0 & 0xFFFF, q = this.queues.get(id), saved = { ...r };
+    const [at, size] = [lab.sim.u32(r.a0), lab.sim.u32(r.a0 + 4)];
+    if ((r.d1 | 0) !== TMO_FOREVER) throw new MdetError(`S-MDETDL: OlyQeRd on queue ${h8(id)} with timeout ${r.d1 | 0} from ${where(r.mdr)}: not modelled`);
+    if (!q.length) {
+      if (this.turn && this.turn.queue === id) throw new TurnDone();
+      throw new MdetError(`S-MDETDL: OlyQeRd on the empty queue ${h8(id)} from ${where(r.mdr)} would block${this.turn ? ` in ${this.turn.name}'s turn` : ''}`);
+    }
+    const m = q.shift();
+    if (m.length > size) throw new MdetError(`S-MDETDL: a ${m.length}-byte message on queue ${h8(id)} for a ${size}-byte buffer`);
+    lab.sim.write(at, m);
+    h.finish(saved, { d0: 0 });
+  }
+  satisfied(id, want, mode) {
+    const p = this.flags.get(id);
+    if (mode === TWF_ORW) return (p & want) !== 0;
+    if (mode === TWF_ANDW) return (p & want) === want;
+    throw new MdetError(`S-MDETDL: wait mode ${mode} on flag ${h8(id)}`);
+  }
+  wait_flag(h, r) {
+    const lab = this.lab(), id = r.d0 & 0xFFFF, want = r.d1 >>> 0, mode = r.a1 & 0xFF, saved = { ...r };
+    if (!this.satisfied(id, want, mode)) {
+      if (this.turn && id === this.turn.id) throw new TurnDone();
+      if (id === this.dml_done[0] && (want & this.dml_done[1])) this.engine_wait(saved);
+      else if (this.turn && id === this.nested_flag && !this.waiting) this.nested_wait();
+      if (lab.sim.packet('G' + packRegs(saved)) !== 'OK') throw new MdetError('S-MDETDL: registers not restored after the engine wait');
+      if (!this.satisfied(id, want, mode)) {
+        throw new MdetError(`S-MDETDL: wait for CPU 3 flag ${h8(id)} pattern ${h8(want)} (mode ${mode}) from ${where(saved.mdr)} would block: the flag is ${h8(this.flags.get(id))}${this.turn ? ` in ${this.turn.name}'s turn` : ''}`);
+      }
+    }
+    if (saved.a0) lab.sim.write(saved.a0, pack('<I', this.flags.get(id)));
+    h.finish(saved, { d0: 0 });
+  }
+  // A turn's wait for other tasks' answers (mdet_laf_stop_trc_pdt's wait on the flag 0x300f for PDT's and TRC's ends,
+  // mdet.nested_wait): CPU 3's ring served at once (S-CPU3), the posted dispatches' tasks taking their turns nested, on
+  // a stack of their own, as CPU 3's scheduler would run them while the waiting task blocks (I: their order); the
+  // waiting task's turn then goes on with its registers restored (wait_flag). One level only
+  nested_wait() {
+    this.waiting = this.turn;
+    try { this.camapp.drain_cpu3(true); } finally { this.waiting = null; }
+  }
+  // The offer's wait for the engine: the driver's deferred start taken, then the lab clock to the run's completion,
+  // whose IRQ the lab delivers
+  engine_wait(saved) {
+    const lab = this.lab(), irq = this.f.deferred, intc = lab.nk.intc;
+    if ([...intc.present_now().values()].includes(irq)) {
+      const handler = lab.sim.u32(HANDLER_TABLE + 4 * irq);
+      if (!handler) throw new MdetError(`S-MDETDL: IRQ ${irq} presented with no handler attached`);
+      K.in_interrupt(lab.lt, () => lab.calls(disasm(handler), null, ISR_SP, ISR_CALLER, LIMIT));
+      this.deferred += 1;
+    }
+    if (!this.dml.busy() && !this.dml.pending()) {
+      throw new MdetError(`S-MDETDL: the wait for the engine from ${where(saved.mdr)}: no run in progress (the driver's start did not come)`);
+    }
+    if (this.dml.busy()) lab.advance(this.dml.due - lab.lab_time(), `S-DML run ${this.dml.runs}`);
+    if (this.dml.pending()) lab.kernel.deliver();
+  }
+  // ---- S-CPU3's MDET posts (camapp.mjs drain_cpu3): the function in interrupt context, then the tasks' turns
+  // fn: the posted function (disassembly address), MDET's request function or one of its event setters (event_fn)
+  serve(arg, fn = this.f.post.fn) {
+    const lab = this.lab();
+    if (this.turn && this.turn !== this.waiting) throw new MdetError(`S-MDETDL: a post of ${h8(fn)} served inside ${this.turn.name}'s turn`);
+    this.serves += 1;
+    if (fn !== this.f.post.fn) this.events.push([fn, arg]);
+    this.as_core(this.core3_fns.has(fn), () => K.in_interrupt(lab.lt, () => lab.calls(fn, { a0: arg }, ISR_SP, ISR_CALLER, LIMIT)));
+    for (let n = 0; ; n++) {
+      const t = this.tasks.find((x) => this.runnable(x));
+      if (!t) break;
+      if (n >= 64) throw new MdetError(`S-MDETDL: ${n} turns after one post and ${t.name} still runnable`);
+      this.run_turn(t);
+    }
+  }
+  // a task's turn is due when its flag has a bit it waits for, or its queue a message
+  runnable(t) {
+    if (t === this.waiting) return false;
+    return t.queue !== undefined ? this.queues.get(t.queue).length > 0 : (this.flags.get(t.id) & t.bit) !== 0;
+  }
+  // S-CPU3: the disassembly address of an MDET event setter posted to CPU 3 (models.mjs mdet.events), else null
+  event_fn(fn) {
+    const a = disasm(fn);
+    return this.installed && (Object.values(this.f.events).includes(a) || Object.values(this.f.posts).includes(a)) ? a : null;
+  }
+  // fn with the core register (0x8050) at 3 when on, as CPU 3 reads it, and back at the lab's 0 after. The deferred
+  // calls CPU 3's code posted meanwhile (its own ring, mdet.cpu3_deferred: the PDT and TRC drivers' interfaces post
+  // their open, close and start callbacks so) then run as CPU 3's IRQ 53 would take them: the handler CPU 3's table
+  // holds (mdet.cpu3_handlers), in interrupt context with the core register at 3, until the ring is empty (I: on CPU 3
+  // they would preempt the task at once; here they follow the turn). A post through a ring [t][3] (CPU 3 to any CPU)
+  // has no server in the lab: one is the session's error. A TurnDone from fn ends the turn after these
+  as_core(on, fn) {
+    if (!on) return fn();
+    const lab = this.lab(), sim = lab.sim, ipi = this.cpu3_ipi(), was = sim.u32(CORE_INDEX);
+    let err = null;
+    sim.word(CORE_INDEX, 3);
+    try { fn(); } catch (e) { err = e; } finally { sim.word(CORE_INDEX, was); }
+    if (err && !(err instanceof TurnDone)) throw err;
+    this.cpu3_deferred_run();
+    const after = this.cpu3_ipi(), moved = [0, 1, 2, 3].filter((t) => after[t] !== ipi[t]);
+    if (moved.length) throw new MdetError(`S-MDETDL: CPU 3's code posted through ${moved.map((t) => `ring [${t}][3]`).join(', ')}, which the lab does not serve`);
+    if (err) throw err;
+  }
+  // the write indexes of the rings [0..3][3]
+  cpu3_ipi() { const lab = this.lab(); return [0, 1, 2, 3].map((t) => lab.sim.read(lab.ipi_desc(t, 3)[0], 1)[0]); }
+  // CPU 3's deferred calls: its ring's write and read indexes (+0x180, +0x184; the runner 0x5005062d) differ while
+  // calls wait; IRQ 53's handler runs them
+  cpu3_deferred_run() {
+    const lab = this.lab(), sim = lab.sim, d = this.f.cpu3_deferred, irq = this.f.deferred;
+    for (let n = 0; sim.u32(d + 0x180) !== sim.u32(d + 0x184); n++) {
+      if (n >= 8) throw new MdetError(`S-MDETDL: CPU 3's deferred calls still waiting after ${n} runs of IRQ ${irq}`);
+      const handler = sim.u32(this.f.cpu3_handlers + 4 * irq);
+      if (!handler) throw new MdetError(`S-MDETDL: CPU 3's deferred calls wait and its IRQ ${irq} has no handler attached`);
+      const was = sim.u32(CORE_INDEX);
+      sim.word(CORE_INDEX, 3);
+      try { K.in_interrupt(lab.lt, () => lab.calls(disasm(handler), null, ISR_SP, ISR_CALLER, LIMIT)); } finally { sim.word(CORE_INDEX, was); }
+      this.deferred3 += 1;
+    }
+  }
+  run_turn(t) {
+    const lab = this.lab(), outer = this.turn, nested = outer !== null;
+    this.turn = t;
+    this.turns.set(t.name, (this.turns.get(t.name) ?? 0) + 1);
+    if (nested) this.nested += 1;
+    try {
+      this.as_core(t.core3, () => lab.calls(t.entry, null, nested ? NESTED_STACK : CPU3_STACK, nested ? NESTED_CALLER : CPU3_CALLER, LIMIT));
+      throw new MdetError(`S-MDETDL: ${t.name}'s body returned`);
+    } catch (e) {
+      if (!(e instanceof TurnDone)) throw e;
+    } finally { this.turn = outer; }
+  }
+  // ---- S-LEARNDATA
+  learning_read(h, r) {
+    const lab = this.lab(), L = this.f.learning;
+    if ((r.d0 & 0xFFFF) !== L.group) { lab.passthrough(r); return; }
+    const item = r.d1 & 0xFFFF;
+    if ((r.a0 >>> 0) !== L.dest || item >= Object.keys(KINDS).length) {
+      throw new MdetError(`S-LEARNDATA: read of group ${h8(L.group)} item ${item} to ${h8(r.a0)} from ${where(r.mdr)}: not learning_data_load's`);
+    }
+    const rec = lab.alloc(pack('<II', L.dest, L.size), 4);
+    this.loads.push(item);
+    this.log('learndata', `item ${item} (${KINDS[item + 1]}): ${L.size} bytes to ${h8(L.dest)} answered, not copied`);
+    h.finish(r, { a0: rec });
+  }
+  // ---- S-TAKEMDET
+  // After lab time passed (camapp.mjs tick): the requests, then S-TAKEFRAME's subject bit (on while MDET runs and the
+  // live scene is shown), then the offer, so that the offer's UP_FACE finds the bit
+  tick() {
+    const s = this.s, sub = this.camapp.subject;
+    if (!this.camapp.started || !sub) return;
+    if (this.take_native) { this.tick_take(); return; }
+    const live = sub.live(), kind = live ? sub.kind() : null, run = kind !== null && Object.hasOwn(KINDS, kind);
+    if (run) {
+      if (this.kind === null) this.request('start', kind);
+      else if (kind !== this.kind) this.request('change_mode', kind);
+      this.kind = kind;
+    } else if (kind === 0 && this.kind !== null) {
+      this.request('end', 0);
+      this.kind = null; this.step = null;
+    }
+    this.camapp.take_subject_frames(live && this.kind !== null);                     // S-TAKEFRAME
+    if (!run) return;
+    const step = Math.floor(s.lab.lab_time() / OFFER_NS);
+    if (step !== this.step) { this.step = step; this.offer(); }
+  }
+  // TAKE's native route: MDET installed after TAKE's first request, then an offer per step while TAKE has MDET
+  // started at a kind, the live scene is shown, MDET's request slot is free (no request of TAKE's in flight: an offer
+  // then would take the poster's busy branch) and LAF is started (subject.active, which START's LAF start sets and
+  // END's clears)
+  tick_take() {
+    const sub = this.camapp.subject, lab = this.lab();
+    if (!this.take_seen) return;
+    if (!this.installed) this.install();
+    if (this.kind === null || !Object.hasOwn(KINDS, this.kind) || !sub.live()) return;
+    if (lab.sim.read(this.f.post.slot, 1)[0] || lab.sim.read(sub.f.active, 1)[0] !== 1) return;
+    const step = Math.floor(lab.lab_time() / OFFER_NS);
+    if (step !== this.step) { this.step = step; this.offer(); }
+  }
+  request(name, kind) {
+    if (!this.installed) this.install();
+    const lab = this.lab();
+    // --cpu3 native: while the engine runs, MDET_DL_REQ on core 3 waits in the offer for its IRQ, and the request
+    // (start, change_mode and end wait for MDET's answer on a CPU 0 flag) would wait inside a lab call, where lab time
+    // does not move: the lab clock first runs to the run's completion, as the S-MDETDL path's engine wait runs it (the
+    // camera's TAKE waits with time moving; core 3 then takes IRQ 285 and the request at CPU 0's idle point)
+    if (this.native && this.dml.busy()) lab.advance(this.dml.due - lab.lab_time(), `S-DML run ${this.dml.runs} before ${name}`);
+    if (lab.sim.read(this.f.post.slot, 1)[0]) throw new MdetError(`S-TAKEMDET: MDET's request slot is busy before ${name}`);
+    this.requests.push([name, kind]);
+    const e0 = lab.kernel.errors.length;
+    const rc = lab.call(this.f.api[name], { d0: kind }, null, null, LIMIT).d0 & 0xFFFF;
+    this.errlog_check(e0, name);
+    this.s.settle(`S-TAKEMDET ${name}`);
+    if (rc !== 0) throw new MdetError(`S-TAKEMDET: mdet_dl_${name}(${kind}) returned ${rc}`);
+    this.log('takemdet', `${name}(${kind}${kind ? `, ${KINDS[kind]}` : ''})`);
+    this.camapp.drain_cpu3();                                                       // S-CPU3: DISP_FRAME's posts
+  }
+  offer() {
+    const lab = this.lab(), R = this.f.record, sub = this.camapp.subject;
+    const rec = new Uint8Array(R.size), dv = new DataView(rec.buffer);
+    this.offers += 1;
+    dv.setUint32(0, this.offers, true);
+    dv.setUint16(R.buff_id, YC_ID, true);
+    dv.setUint16(R.w, YC_W, true);
+    dv.setUint16(R.h, YC_H, true);
+    rec[R.movie] = STILL;
+    dv.setUint16(R.zoom, NO_ZOOM, true);
+    rec[R.aspect] = sub.call(sub.f.aspect_code).d0 & 0xFF;
+    this.requests.push(['offer', this.offers]);
+    const records = this.records(), e0 = lab.kernel.errors.length;
+    this.dml.source = () => records;                                               // S-DML's output, this run
+    // with --cpu3 native the engine starts on core 3 after the call returns: the records stay the source until the next
+    // offer's
+    let rc;
+    try { rc = lab.call(this.f.api.offer, { a0: lab.alloc(rec, 4) }, null, null, LIMIT).d0 & 0xFFFF; } finally { if (!this.native) this.dml.source = null; }
+    this.errlog_check(e0, 'offer_yc_data');
+    this.s.settle('S-TAKEMDET offer');
+    if (rc !== 0) throw new MdetError(`S-TAKEMDET: mdet_dl_offer_yc_data(frame ${this.offers}) returned ${rc}`);
+    this.camapp.drain_cpu3();                                                       // S-CPU3: MDET's UP_FACE, one turn
+  }
+  // TAKE's message 81, which TAKE's status-change callback posts to TAKE's queue when LAF's tracking status changes
+  // (its guard byte set until the handler clears it), taken from the queue as TAKE's task would take it (the queue's
+  // other messages, which no task of the lab reads, written back in their order) and served by its handler's step to
+  // take_mov (mdet.take): the guard cleared, TAKE's tracking-source bits from TAKE's own builders and take_mov's mode
+  // setter with them under their mask, natively. The rest of TAKE's live-view rebuild (0x5039bb7e) does not run. A rise
+  // of take_mov's LAF mode runs TAKE_MOV's start, whose mdet_laf_start LAF's tasks take on CPU 3 (S-CPU3); a fall runs
+  // mdet_laf_end, whose wait S-CPU3 serves (laf_wait). No session calls it (test_mdet.mjs does, spec 5.9): with the LAF
+  // mode on, take_mov asks a chase cycle of LAF every live-view frame after its EMS1 run, which the lab cannot make
+  // (TAKE_MOV's frame events come from the image pipeline's live-view sequencer, which does not run), and LAF started
+  // without them stops taking MDET's subjects (X): a state the camera does not stay in. So in a session the message
+  // stays in TAKE's queue, as it did
+  take_serve() {
+    if (this.take_native) { this.take_serve_native(); return; }
+    const lab = this.lab(), T = this.f.take;
+    if (lab.sim.read(T.posted, 1)[0] !== 1) return;
+    const id = this.u16(T.queue), msgs = [];
+    for (let m; (m = this.take_queue(id, 'read')); ) msgs.push(m);
+    const is = (m) => { const dv = new DataView(m.buffer); return dv.getUint32(8, true) === T.message && dv.getUint32(12, true) === runtime(T.handler); };
+    const mine = msgs.filter(is);
+    for (const m of msgs.filter((x) => !is(x))) this.take_queue(id, 'write', m);
+    if (mine.length !== 1) throw new MdetError(`S-TAKEMDET: TAKE's guard ${h8(T.posted)} is set and its queue ${h8(id)} holds ${mine.length} messages ${T.message}`);
+    const e0 = lab.kernel.errors.length, call = (fn, regs = null) => lab.call(fn, regs, null, null, LIMIT).d0 >>> 0;
+    lab.sim.write(T.posted, new Uint8Array([0]));
+    const bits = (call(T.sources[0], { a0: T.ctx }) | call(T.sources[1])) & T.mask;
+    call(T.mode_set, { d0: bits, d1: T.mask, a0: call(T.lv_kind) & 0xFFFF });
+    this.errlog_check(e0, 'TAKE\'s message 81', 'S-TAKEMDET');
+    this.s.settle('S-TAKEMDET message 81');
+    const laf = this.u16(T.laf_mode);
+    this.take_msgs.push([bits, laf]);
+    this.log('takemdet', `TAKE's message ${T.message}: tracking-source bits ${h8(bits)}, take_mov's LAF mode ${h8(laf)}`);
+    this.camapp.drain_cpu3();                                                       // S-CPU3: LAF's start or end
+  }
+  // TAKE's native route: TAKE_FUNC took message 81 itself (its guard cleared, X) with the tracking-source bits held
+  // off; the step to take_mov as above, without the queue, the bits passing
+  take_serve_native() {
+    const lab = this.lab(), T = this.f.take;
+    const e0 = lab.kernel.errors.length, call = (fn, regs = null) => lab.call(fn, regs, null, null, LIMIT).d0 >>> 0;
+    const bits = (call(T.sources[0], { a0: T.ctx }) | call(T.sources[1])) & T.mask;
+    this.serving = true;
+    try { call(T.mode_set, { d0: bits, d1: T.mask, a0: call(T.lv_kind) & 0xFFFF }); } finally { this.serving = false; }
+    this.errlog_check(e0, 'TAKE\'s message 81', 'S-TAKEMDET');
+    this.s.settle('S-TAKEMDET message 81');
+    const laf = this.u16(T.laf_mode);
+    this.take_msgs.push([bits, laf]);
+    this.log('takemdet', `take_mov's mode as TAKE's message ${T.message}: tracking-source bits ${h8(bits)}, take_mov's LAF mode ${h8(laf)}`);
+    this.camapp.drain_cpu3();                                                       // S-CPU3: LAF's start or end
+  }
+  // one message of TAKE's queue (OlyQeRd / OlyQeWr natively, without waiting): read gives its 16 bytes or null when the
+  // queue is empty; write puts one back
+  take_queue(id, op, m = null) {
+    const lab = this.lab(), size = this.f.queue_message, buf = lab.alloc(m ?? new Uint8Array(size), 4);
+    const rc = lab.call(op === 'read' ? OLY.qrd : OLY.qwr, { d0: id, d1: TMO_POLL, a0: lab.alloc(pack('<II', buf, size), 4) }, null, null, LIMIT).d0 | 0;
+    if (op === 'read') {
+      if (rc === E_TMOUT) return null;
+      if (rc !== 0) throw new MdetError(`S-TAKEMDET: OlyQeRd on TAKE's queue ${h8(id)} returned ${rc}`);
+      return lab.sim.read(buf, size).slice();
+    }
+    if (rc !== 0) throw new MdetError(`S-TAKEMDET: OlyQeWr of a message back to TAKE's queue ${h8(id)} returned ${rc}`);
+    return null;
+  }
+  // S-DML's records for an offer: S-SCENE's subjects of the kind now, placed in MDET's frame (subject.mjs frames()),
+  // each body in class 3g and each part it shows in class 3g + PART at its own box, in the network's class order (for
+  // AIRPLANE, MDET's classes 7 and 8 are the network's 8 and 7). MDET pairs a part with the body whose box it overlaps
+  // and whose centre and size are nearest (judge_comb, spec 5.6): the scene's own geometry, no placement for it
+  records() {
+    const sub = this.camapp.subject, { t } = this.s.scene_step(), even = (v) => v & ~1;
+    const fr = sub.frames(this.kind, t);
+    this.boxes = fr.boxes; this.parts = fr.parts;
+    this.offer_t = t;
+    const net = (cls) => (this.kind === AIRPLANE && (cls === 7 || cls === 8) ? 15 - cls : cls);
+    const rec = (cls, [x0, y0, x1, y1]) => ({ cls: net(cls), score: SCORE, h: even(y1 - y0), w: even(x1 - x0),
+      cy: Math.min((y0 + y1) >> 1, MAX_Y), cx: Math.min((x0 + x1) >> 1, MAX_X) });
+    const out = this.boxes.map((b) => rec(3 * GROUP, b));
+    this.parts.forEach((ps) => {
+      for (const [name, b] of Object.entries(ps)) {
+        if (!Object.hasOwn(PART, name)) throw new MdetError(`S-DML: S-SCENE's part ${JSON.stringify(name)} has no class`);
+        out.push(rec(3 * GROUP + PART[name], b));
+      }
+    });
+    return out;
+  }
+  // A request (its CPU 3 side included) that made the firmware log an error stops the session: MDET logs each refusal
+  // it makes (a bad state, kind, record or read), and none is expected of the path the lab runs (X)
+  errlog_check(e0, what, label = 'S-TAKEMDET') {
+    const bad = this.lab().kernel.errors.slice(e0).filter(([code]) => !EXPECTED_ERRLOG.has(code));
+    if (bad.length) throw new MdetError(`${label}: ${label === 'S-TAKEMDET' ? 'mdet_dl_' : ''}${what}: the firmware logged ${bad.map(([c, , , w]) => `${h8(c)} from ${w}`).join('; ')}`);
+  }
+  // MDET's subject records (set_subject_detect_result's, mdet.result): [{sbj_kind, body, parts: [part 1, part 2]}]
+  // of the slots whose kind is not 0, each box [cx, cy, w, h, rel, dtct] (all 0: none)
+  subjects() {
+    const lab = this.lab(), R = this.f.result, out = [];
+    for (let i = 0; i < R.count; i++) {
+      const b = lab.sim.read(R.records + R.size * i, R.size), dv = new DataView(b.buffer, b.byteOffset, b.length);
+      const box = (o) => [dv.getUint16(o, true), dv.getUint16(o + 2, true), dv.getUint16(o + 4, true), dv.getUint16(o + 6, true), b[o + 8], b[o + 9]];
+      const kind = dv.getUint16(0, true);
+      if (kind) out.push({ sbj_kind: kind, body: box(R.body), parts: R.parts.map(box) });
+    }
+    return out;
+  }
+  // The subject frames MDET's table holds as the getter would give them to DISP_FRAME (src/fw/models.mjs subject): the
+  // kind, the device, the aspect code of the getter's pair, the scene time of the last offer, the list records as
+  // [x0, y0, x1, y1] (the first and last corners), the main and part records' flags (0 in the lab's sessions, where the
+  // list is all of it, X; the state that fills them is spec U9) and the runs of MDET's writer
+  frames_status() {
+    const lab = this.lab(), F = this.camapp.subject.f, tb = F.table, rd = (a) => lab.sim.read(a, 1)[0];
+    const n = rd(F.active) === 1 ? rd(tb.count) : 0, boxes = [];
+    for (let i = 0; i < n; i++) { const w = [...new Uint16Array(lab.sim.read(tb.list + 16 * i, 16).slice().buffer)]; boxes.push([w[0], w[1], w[6], w[7]]); }
+    const pair = [rd(F.aspect[0]), rd(F.aspect[1])];
+    const aspect = Number(Object.keys(F.aspect_pairs).find((k) => F.aspect_pairs[k][0] === pair[0] && F.aspect_pairs[k][1] === pair[1]) ?? 0);
+    return { source: 'mdet', kind: this.kind, device: this.s.device, aspect, t: this.offer_t, frames: boxes.length, boxes, main: rd(tb.main[0]), part: rd(tb.part[0]), writes: this.table_writes };
+  }
+  status() {
+    const d = this.dml;
+    return { kind: this.kind, requests: this.requests.length, offers: this.offers, serves: this.serves, turns: Object.fromEntries(this.turns),
+      deferred: this.deferred, dml_runs: d ? d.runs : 0, irqs: this.irqs, callbacks: this.callbacks, loads: this.loads.length,
+      records: this.boxes.length, parts: this.parts.reduce((n, p) => n + Object.keys(p).length, 0),
+      subjects: this.installed ? this.subjects().length : 0, laf: this.installed ? this.laf_status() : null,
+      events: this.events.length, laf_steps: { ...this.counts }, deferred3: this.deferred3,
+      pdt_runs: this.installed ? Object.fromEntries(Object.entries(this.pdt.e).map(([k, x]) => [k, x.runs])) : null };
+  }
+  // LAF's main-subject state (src/fw/models.mjs mdet.laf): the AF area {x0, y0, x1, y1} its candidate test uses, the
+  // candidate byte of each of LAF's subjects, its tracking status and the copy the status callback keeps, and the state
+  // in which MDET's writer fills the main and part records (spec U9)
+  laf_status() {
+    const lab = this.lab(), L = this.f.laf, rd = (a) => lab.sim.read(a, 1)[0];
+    return { area: [...new Uint16Array(lab.sim.read(L.area, 8).slice().buffer)], candidates: [...lab.sim.read(L.candidates, 8)],
+      tracking: rd(L.tracking), tracking_seen: rd(L.tracking_seen), main_state: rd(L.main_state) };
+  }
+}

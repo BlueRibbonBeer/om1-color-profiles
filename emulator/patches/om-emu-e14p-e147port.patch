@@ -1,0 +1,198 @@
+diff --git a/emu/host/server.mjs b/emu/host/server.mjs
+index b7e2ca1..e685ee1 100644
+--- a/emu/host/server.mjs
++++ b/emu/host/server.mjs
+@@ -123,6 +123,7 @@ export function createPlayServer(api, { onBug } = {}) {
+         res.end(r.body);
+       };
+       const failed = (e) => {
++        try { process.stderr.write(String(e && e.stack || e) + String.fromCharCode(10)); } catch {}
+         if (e instanceof LabError) handleError(e, req.socket);
+         else onBug?.(e);
+         res.destroy();
+diff --git a/emu/src/fw/models.mjs b/emu/src/fw/models.mjs
+index 160493a..500eaf2 100644
+--- a/emu/src/fw/models.mjs
++++ b/emu/src/fw/models.mjs
+@@ -534,6 +534,136 @@ export const MODELS = {
+       table_writer: 0x5083A766,
+     },
+   },
++  E14P: {
++    name: 'OM-1 (E146 port)', bin: 'OLY_E_14P_9999_0000_0000.BIN', version: '1.3-port-fs1', res_block: 'blk02000000.OE.0101.bin', checked: true,
++    rom_len: 33554368, rom_sha256: 'd21d4b5ca8f2382796ad2e8835e292e1e240057af115c3eb48aefbd60670bc84',
++    // the reset head's jump into the run-time copy at 0x50000082: mov 0x600210c5,a0; jmp (a0) (D)
++    image_base: 0x60021020,
++    res_len: 10176992, res_sha256: 'b05dac40db4a90d93476a46a705611f4653cfde224befd3bdbd46427d4c41a6b',
++    panels: { tft: [900, 600], evf: [1600, 1200] },
++    // E143's board; the compositor leaves the register blocks VSC_UNAPPLIED unapplied, as on E147 (I: which of them
++    // E146's firmware writes was not read)
++    board: { family: 'E143', vsc: { unapplied: VSC_UNAPPLIED } },
++    vsc_extra: [0x6800, 0x1400],
++    // the touch panel runs (no touch: false) since 2026-11-14, as E147's: E143's driver and controller with a close
++    // that waits for the touch task before its release (0x501ea754: OlyEvSt of pattern 4 on its flag at 0x501ea77d,
++    // OlySmWt without timeout at 0x501ea78d on the semaphore the task signals at 0x501ea64a; the task's wait has mask
++    // 15 at 0x501ea480) and the wake's 1 ms sleep (0x501eaa94, OlyTaSS at 0x501eaacd), D; X: test/test_touch.mjs,
++    // test/test_dispswitch.mjs
++    chain_sleeps: true,
++    g4set: G4SET_UNCHECKED,
++    // the lens on the mount natively, the default (src/lab/lens.mjs; docs/hle-gaps/4.4.md 4.4.3): its driver is E143's
++    // but for addresses, the debug log's line numbers and the order of a few instructions (X: its serial layer, init
++    // chain, power-on and detect paths and frame table compared with E143's instruction for instruction), the addresses
++    // read by src/fw/facts.mjs lensDriver; its start sends E143's 15 frames (X)
++    lens_native: true,
++    // The resource tables natively, as E143's (src/lab/resnand.mjs H-RESINIT, S-RESNAND; docs/hle-gaps/4.5.md 4.5, D unless
++    // tagged): USTART_L's loader 0x501ada65 (its call 0x500242b5, before the lens data cache load 0x500242eb), res_size
++    // 0x501ae532 and res_read 0x501adfe4 (USTART_L's sound 0 at 0x500243ef / 0x50024407, into 0xa4000000), the NAND
++    // erase operation 0x10300 (the type-2 write path's, 0x501ae83b); the sound area: load, the loader's first read
++    // (0x501ada85: 0x4e3e0000, E143's 0x4e420000; the loader's tables and its eleven sub-indexes, src/fw/facts.mjs
++    // resTables); guard, the flash access guard 0x50000735's window for it (0x4e3e0000..0x4e420000, the window below
++    // E143's); end, the guard's next window, the RAM log at 0x4e820000 as E143's (the area's real extent is I);
++    // extract_sha256: src/fw/nand.mjs nandExtract over this .BIN (561 spans, 3,702,566 bytes, X)
++    res_nand: {
++      loader: 0x501ADA65, size: 0x501AE532, read: 0x501ADFE4, slot: 0xA4000000, erase: 0x10300,
++      sound: { load: 0x4E420000, guard: [0x4E420000, 0x4E460000], end: 0x4E820000 },
++      extract_sha256: 'b97f081bd72e2516b7f463b809735b12f394ee3b84901bf5630cf36d10b01941',
++    },
++    // the SCPU's block at file offset 0x0e520000, byte-identical to E143's (docs/om1-scpu-spec.md section 2; D: the same
++    // sha256), so E143's pins and gate
++    scpu_lle: {
++      block: 'blk0e520000.OE.0107.bin', sha256: '2d930ac588014c250391d6af3a49fe7372852fc5eafbac5d2ac73df04be94807',
++      pins: { request: 'PB12', ready: 'PC3', message: 'PC2' }, gate: 0x20008390,
++    },
++    // the SCPU's backed-up words the firmware writes and reads, [index, byte], and its writes without data or an
++    // answer (src/lab/scpudev.mjs S-SCPUDEV; E143's [2, 0] and none): the time-zone record's write and read wrappers
++    // at 0x5005c164 and 0x5005c171 pass index 2, byte 0 (D); port_scan: UI_IN's port-scan request 0x5005edec and the
++    // inbound 0x08 handler 0x5005eec0 are E143's 0x5005d36a and 0x5005d43e instruction for instruction (D;
++    // src/lab/play.mjs H-UIINSCAN)
++    scpu: { words: [[2, 0]], quiet: [], port_scan: true },
++    // as E143's (D): the SCPU init 0x5004f6d7 attaches 0x5004fc7f at level 5 (0x5004f910..1b); UI_IN's port init
++    // registers 0x50152295 (0x5015226f..75); its start stage calls 0x5015227f (0x5014fd27)
++    scpu_port: { irq: [0x5004FC7F, 5], register: 0x5004F953, callback: 0x50152295, old_state: 0x5015227F },
++    // as E143's (D: the module init, ACC_MAIN, the probe, the sampler's completion, the copy, the correction, the
++    // register API and PER_SLOPE compare instruction for instruction with E143's but for addresses; the gauge's getter
++    // calls the adjust state machine with a 72-byte frame, which has a seventh operation): the init 0x5004999e calls the
++    // device part at 0x500499a5 and stores 0x6034d9d4 and the run-time 0x6006af12 (= 0x50049ef2) at 0x6298d750 /
++    // 0x6298d754; the completion 0x50049dfb packs 0x6298d7ce..d2 and 0x6298d7d6; the remap 0x50061a33 reads 0x6034e2c4;
++    // PER_ROTATE's init 0x5005bb0e and task 0x5005bc00 compare with E143's instruction for instruction but for absolute
++    // addresses, with the same two hysteresis tables, the same words 0xa32c64f0..f8 and the getter's halfwords at
++    // 0x6034e2b8; its publish is 0x50025153 (D)
++    acc: {
++      init: 0x5004999E, device: 0x500499A5, ptrs: [0x6298D750, 0x6298D754], main: 0x50049BB3, probed: 0x6298D7B0,
++      reg: { open: 0x5004E3F3, read: 0x5004E5D9, write: 0x5004E5EF, close: 0x5004E5CE },
++      dev: [6, 107], who_am_i: [0x0F, 0x6A], setup: [[0x10, 0x10], [0x0D, 0x01]],
++      copy: 0x50049EF2, correct: 0x5004A0CD, words: [0x6298D7CE, 0x6298D7D6], counter: 0x6034D9D4,
++      refs: 0x6034D9B0, axes: 0x6034E2C4,
++      slope: { init: 0x500615E7, main: 0x50061652, get: 0x50061436 },
++      rotate: { init: 0x5005BB0E, main: 0x5005BC00, get: 0x5005BBD7, pose: 0xA32C64F8, index: 0xA32C64F4, publish: 0x50025153, event: 0x04020310 },
++    },
++    // as E143's (D): pool 2's get 0x5000314d and release 0x50003157, block 16512 (the table 0x60029910), memory 0x62424700
++    heap_pool: { get: 0x5000314D, put: 0x50003157, bytes: 16512 },
++    // the card's file system natively (src/lab/storage.mjs; X: modelcheck's card), and its HLS side (src/lab/media.mjs;
++    // docs/hle-gaps/4.8.md 4.8.7): E143's (its entry has the meaning of each field), each function paired by the map
++    // (bin/xto.mjs) and compared with E143's instruction for instruction but for absolute addresses and source line
++    // numbers (D): the reception's getter, slot 2 and the receive body, operator new, the event classes' ctors (697,
++    // 711 and 696 as E143's; the senders allocate 44, 36 and 40 bytes), the media control's class ctor (0x50aca769),
++    // getMediaCtrlCBC, getMediaProgress, executeMediaFormatStart (the progress event 0x04020011), api_media's format
++    // and media status, the flag setter, the mount state getter and setter, UI_IN's level getter and the module event
++    // post. Three ids differ: the media control request is TRA 1509 (its ctor's id; E143's 1511), the progress and
++    // the result 1511 and 1512 (cbMediaCtrlResult 0x50cfbf3c, the progress send 0x50cfc6e5, the sender 0x50cfcb36 and
++    // the reactive's state 6 0x50ad5b24 test them; E143's 1513 and 1514); the API's reply queue is the halfword
++    // 0x6004320e (api_media's format reads it at 0x503ecb06; the map's data pairing, 0x60043200, is not it). errlog:
++    // E143's movie time query's (MOVIE_TIME_ERRLOG), from the same time code conversion (E146 0x5043fa3d: E143's
++    // 0x5044949b instruction for instruction but for the log's line number, X), on the shooting screen with either
++    // lens (X)
++    card_fs: {
++      native: true,
++      errlog: [MOVIE_TIME_ERRLOG],
++      // the second card slot at the forms the rule reads in its image (X: test_storage's --slot2 sessions)
++      second_slot: true,
++      hls: {
++        reception: 0x50AC655A, sync_slot: 2, new: 0x50DACAF5,
++        events: { result: [0x50AD32E7, 44], media: [0x50AD2FD2, 36], mount: [0x50AD324A, 40] },
++        ids: { progress: 1511, result: 1512 },
++        // rating_erase on E146 and E147 (docs/hle-gaps/4.8.md 4.8.16, 4.8.22): Erase All's Save sends command 6 there
++        // too (X); refused until 2026-12-01 because the DCF edit's 64 KiB buffer (0xbc849400 on E146) lay past the
++        // lab's 384 MiB DRAM. Since 2026-11-23 the E143 family's DRAM is 512 MiB (src/fw/facts.mjs mmDramSize), which
++        // holds it, and the command runs natively (X, 2026-12-01: test_eraseall.mjs, a rated picture kept)
++        // copy_all: E143's (docs/hle-gaps/4.8.md 4.8.27, D): the start table's command 2 is executeCopyAllStart
++        // 0x50cfc2e3 and getCopyAllProgress 0x50cfc371 (their run-time addresses loaded by the table's fill,
++        // 0x50cf466d and 0x50cf468e, where E143's loads its own); the start calls the count 0x503f9dc4 (API 0x70011)
++        // and the picture file API's copy all 0x503f99b8 (API 0x7000e), each E143's instruction for instruction but
++        // for call targets, branches and the reply queue 0x6004320e; the end check 0x50cfce4c loads 0xf0000024
++        // (0x50cfce85)
++        ctrl: { request: 1509, cmd: 32, media: 34, option: 36, format: 1, erase_all: 3, unlock_all: 5, rating_erase: 6,
++          wifi: { instance: 0x50BE6384, notify: 0x50BE8650, event: 0x041B0055 }, cbc: 0x50CFC765, progress: 0x50CFC1E7,
++          api: 0x503ECA4D, reply_queue: 0x6004320E, progress_event: 0x04020011, kinds: { progress: 3, done: 72 },
++          status: 0x503ECE04, flag: [0x50ABEF30, 15261],
++          copy_all: 2, copy: { api: 0x503F99B8, count: 0x503F9DC4, progress: 0x50CFC371, no_copy: 0xF0000024 } },
++        mount: { get: 0x50AD4AF7, set: 0x50AD4C8B, unmounted: 0, mounted: 8, rec_end: 2, end: 8 },
++        slots: [{ kind: 4, switch: 0x1506 }, { kind: 8, switch: 0x1518 }],
++        switch_level: 0x5014FD76, switch_event: 0x02020000, publish: 0x50025160,
++      },
++    },
++    // the power manager and the power-off natively, with E143's IO expanders (X: test_scpu's and test_scpum4's power
++    // sessions; docs/hle-gaps/4.7.md 4.7.4)
++    power_native: true,
++    // REC_FILE and REC_IMAGE natively, at the addresses recFile and recImage read (X: test_storage's S2 file, its Exif
++    // Model 'OM-1MarkII', made in REC_IMAGE's task 28 since 2026-11-10, docs/hle-gaps/4.3.md 4.3.5)
++    rec_native: true,
++    // S-NVRAM's B store (src/lab/menu.mjs B_WORDS): its format, the halfword the registry bootstrap gives the store
++    // (`movhu (0x6009a3cc),d0` at 0x50041778, E143's 0x50040b71; 0x000a, D)
++    nvram: { b_format: 0x000A },
++    // as E143's (D): the GIO init 0x50002a21 ends with 0x50002b5e (0x50002a2e), slots at 0xa32c1f74; the EDID state is
++    // the word 0x62a67880 its getter 0x501d8647 reads. The hot-plug handler's work runs in the display init's HDMI task
++    // 0x501dc568 (extra_tasks), not in task 16 as E143's
++    hdmi: { gio_slots: 0x50002B5E, state: [0x62A67880, 4] },
++    extra_tasks: [
++      0x501DC568,   // started by the display task init (E143 0x501c2f13 starts no task; E147 starts 0x501e3eca)
++    ],
++  },
+   E146: {
+     name: 'OM-1 II', bin: 'OLY_E_146_1300_0000_0000.BIN', version: '1.3', res_block: 'blk02000000.OE.0101.bin', checked: true,
+     rom_len: 33554368, rom_sha256: '125c9ff8f43396f48f55b9b3a62279a9fea29623038e02cb4b397f6a76c7c95c',
+@@ -1538,6 +1668,30 @@ export const MODELS = {
+     },
+   },
+ };
++// e147port: OM-1 sound area for the E147-on-E143 port (OMS/e147port-tools/emu_sound_override.py)
++// The E147-on-E143 port (OMS/e147port-tools/build_e147port.py) keeps the sound area where the OM-1 has it,
++// 0x4e420000..0x4e460000 (OM-1 v1.9's and E14P's facts), as the reference E146-on-E143 port does. Only a run
++// that sets OM_EMU_E147_SOUND=om1 gets them; the stock E147 model is unchanged.
++if (globalThis.process?.env?.OM_EMU_E147_SOUND === 'om1' && MODELS.E147?.res_nand?.sound) {
++  MODELS.E147 = { ...MODELS.E147, res_nand: { ...MODELS.E147.res_nand,
++    sound: { ...MODELS.E147.res_nand.sound, load: 0x4e420000, guard: [0x4e420000, 0x4e460000] } } };
++}
++
++// e147port: the E147-on-E143 port (OMS/e147port-tools/emu_port_override.py)
++// The E147-on-E143 port (OMS/e147port-tools/build_e147port.py) keeps the sound area where the OM-1 has it,
++// 0x4e420000..0x4e460000 (OM-1 v1.9's and E14P's facts), as the reference E146->E143 port does, and runs
++// from a container of its own. Only a run that sets OM_EMU_E147_PORT=1 gets these; the stock E147 model
++// is unchanged. The variables come from mkunpack.mjs by way of wsl_play_start.sh.
++// With OM_EMU_E147_SCPU=om1 the sub-CPU is the OM-1's image, run in low-level emulation as E14P runs it
++// (E147 itself has no scpu_lle: its sub-CPU is scripted), which is what the port container carries.
++if (globalThis.process?.env?.OM_EMU_E147_PORT === '1' && MODELS.E147?.res_nand?.sound) {
++  const env = globalThis.process.env;
++  MODELS.E147 = { ...MODELS.E147, bin: env.OM_EMU_E147_PORT_BIN, rom_sha256: env.OM_EMU_E147_PORT_ROM_SHA,
++    res_nand: { ...MODELS.E147.res_nand, extract_sha256: env.OM_EMU_E147_PORT_NAND_SHA,
++      sound: { ...MODELS.E147.res_nand.sound, load: 0x4e420000, guard: [0x4e420000, 0x4e460000] } } };
++  if (env.OM_EMU_E147_SCPU === 'om1' && MODELS.E14P?.scpu_lle) MODELS.E147.scpu_lle = MODELS.E14P.scpu_lle;
++}
++
+ export const codeOf = (m) => 'E' + m.bin.slice(6, 9);
+ export const romPath = (m) => `unpacked/${codeOf(m)}/${m.bin}.blk00000000.OE.0100.bin`;
+ export const resPath = (m) => `unpacked/${codeOf(m)}/${m.bin}.${m.res_block}`;
+diff --git a/emu/src/fw/ports.mjs b/emu/src/fw/ports.mjs
+index 0a9721f..8e23949 100644
+--- a/emu/src/fw/ports.mjs
++++ b/emu/src/fw/ports.mjs
+@@ -12211,3 +12211,9 @@ export const KNOBS = {
+   E139: { cflush_returns: [0x50003b63], block_save: { fn: 0x50003b27, returns: [0x502ff7d1] } },
+   E148: { cflush_returns: [0x50003c75], block_save: { fn: 0x50003c39, returns: [0x5030642e] } },
+ };
++
++// E14P (models.mjs): the E146-on-E143 port firmware carries the E146
++// build code layout, so it uses E146 cross-build tables.
++PORTS.E14P = PORTS.E146;
++if (FACTS.E146 && !FACTS.E14P) FACTS.E14P = FACTS.E146;
++if (KNOBS.E146 && !KNOBS.E14P) KNOBS.E14P = KNOBS.E146;

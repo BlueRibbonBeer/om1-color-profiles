@@ -1,0 +1,352 @@
+"""Verification suite for CCWheel-5P (5 independent 12-zone color profiles + cold boot) in om-emu.
+
+    python -u -I verify_ccwheel_5p.py <port> <token> --phase1
+    python -u -I verify_ccwheel_5p.py <port> <token> --phase2
+"""
+import os
+import re
+import struct
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OMS = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(OMS, 'stage0-tools'))
+sys.path.insert(0, os.path.join(OMS, 'stage1-tools'))
+import omdbg
+import verify_a as V
+
+# Override verify_a ORDER with our exact 44-mode carousel (adds 54..57, no 58/59)
+V.ORDER = [7, 0, 1, 2, 5, 3, 6, 28, 21, 29, 30, 9, 31, 32] + list(range(11, 54)) + [61, 62, 54, 55, 56, 57, 63]
+
+WRITER, READER, GETTER = 0x603e94bd, 0x603e94a4, 0x603e63fb
+HANDLER = 0x60ba9c4f
+ACC, CACHED = 0x60463765, 0x60463822
+APP_PGET = 0x6040c4c0
+PGET, PSET, PFIND, PREAD = 0x60063401, 0x600634b2, 0x60062554, 0x60063aa1
+C3D_ALLOW = 0x61048dc5
+C3D_IMG_LOOKUP = 0x61048161
+VD_TYPE_TO_API = 0x60bb9610
+VD_PACK = 0x60b129df
+VD_CONT = 0x60b12a3c
+
+BUF = 0xa32e9800
+
+PROFILES = {
+    21: {'slot': 0, 'name': 'Color Creator',   'zones': [992, 993, 994, 995, 996, 997, 998, 999, 1000, 323, 324, 325], 'sharp': 969, 'contrast': 972, 'p902': 1, 'p967': 0},
+    54: {'slot': 1, 'name': 'Color Profile 1', 'zones': list(range(921, 933)),                                         'sharp': 903, 'contrast': 906, 'p902': 2, 'p967': 0},
+    55: {'slot': 2, 'name': 'Color Profile 2', 'zones': list(range(933, 945)),                                         'sharp': 904, 'contrast': 907, 'p902': 3, 'p967': 0},
+    56: {'slot': 3, 'name': 'Color Profile 3', 'zones': list(range(945, 957)),                                         'sharp': 905, 'contrast': 908, 'p902': 1, 'p967': 1},
+    57: {'slot': 4, 'name': 'Myset4',          'zones': [957, 958, 959, 960, 961, 962, 963, 964, 965, 326, 327, 328],  'sharp': 968, 'contrast': 971, 'p902': 2, 'p967': 1},
+}
+
+EXPECTED_PATTERNS = {
+    21: {'sharp': 1,  'contrast': -1, 'zones': [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1]},
+    54: {'sharp': 2,  'contrast': 0,  'zones': [2, 1, 0, -1, -2, 3, 0, 0, 0, 0, 0, 1]},
+    55: {'sharp': -1, 'contrast': 2,  'zones': [-3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 2]},
+    56: {'sharp': -2, 'contrast': 1,  'zones': [0, 0, 0, 5, -5, 0, 0, 0, 0, 0, 0, 0]},
+    57: {'sharp': 1,  'contrast': 1,  'zones': [3, -2, 1, 0, -1, 2, 0, 0, 0, 0, -4, 4]},
+}
+
+
+def hitreg(x, k):
+    v = (x.get('regs') or {}).get(k)
+    return int(v, 16) if isinstance(v, str) else v
+
+
+def s32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v >= 0x80000000 else v
+
+
+def s16(v):
+    v &= 0xFFFF
+    return v - 65536 if v > 32767 else v
+
+
+def labels():
+    lab = {}
+    dis = os.path.join(HERE, 'build', 'ccwheel_5p.dis.txt')
+    for m in re.finditer(r'^([0-9a-f]{8}) <([^>]+)>:\s*$', open(dis, encoding='utf-8').read(), re.M):
+        lab.setdefault(m.group(2), int(m.group(1), 16))
+    return lab
+
+
+def u8_signed(b):
+    return [x - 256 if x > 127 else x for x in b]
+
+
+def main(argv):
+    port, tok = int(argv[0]), argv[1]
+    phase = argv[2] if len(argv) > 2 else '--phase1'
+    d = omdbg.Dbg(port, tok, 'e146')
+    c = d.c
+    L = labels()
+    bdir = os.path.join(HERE, 'build')
+    GUARD, ARMED, N11, ZONES = L['cm_guard'], L['cm_armed'], L['cm_node11'], L['cm_zones']
+    fails = []
+
+    def check(name, ok, detail=''):
+        print('   %-76s %s%s' % (name, 'OK' if ok else 'FAIL', '' if ok else '  %s' % (detail,)), flush=True)
+        if not ok:
+            fails.append('%s: %s' % (name, detail))
+
+    def wait():
+        t0 = time.time()
+        while time.time() - t0 < 240:
+            try:
+                if c.status().get('phase') == 'running':
+                    return True
+            except Exception:
+                pass
+            time.sleep(2)
+        return False
+
+    if not wait():
+        print('not up')
+        return 1
+    d.detach()
+
+    def w(sid, val):
+        return d.call(WRITER, d0=0, d1=2, a0=sid, a1=val, frame=(0xA0, 12))
+
+    def r(sid):
+        return s16(d.setting(sid))
+
+    def pget(i, part=0, obj=0):
+        res = d.call(PGET, d0=i, d1=part, a0=obj, limit=100000, frame=(0, 12))
+        return s32(hitreg(res, 'd0'))
+
+    def app_pget(i, part=0):
+        res = d.call(APP_PGET, d0=i, d1=part, a0=0, limit=100000, frame=(0, 4))
+        return s32(hitreg(res, 'd0'))
+
+    def pobj(i):
+        res = d.call(PFIND, d0=i, limit=50000, frame=(0, 20))
+        a0 = hitreg(res, 'a0')
+        return a0, (d.u32s(a0 + 4, 1)[0] if a0 else 0)
+
+    def pread(i, part=0):
+        res = d.call(PREAD, d0=i, d1=part, a0=pobj(i)[1], limit=50000, frame=(0, 12))
+        return s32(hitreg(res, 'd0'))
+
+    def flag(a):
+        return struct.unpack('<I', d.read(a, 4))[0]
+
+    def flags():
+        return {'armed': flag(ARMED), 'node11': flag(N11), 'guard': flag(GUARD)}
+
+    def vd_read(S=128):
+        sp_top = hitreg(d.call(L['cc2_fill'], a0=BUF, frame=(0, 4), limit=200000), 'sp')
+        res = d.dbg({'op': 'call', 'fn': hex(VD_PACK), 'frame': [0, S], 'stops': [hex(VD_CONT)],
+                     'read': [[sp_top - S + 96, 13]], 'limit': 200000})
+        rr = res.get('result', res)
+        b = bytes.fromhex(rr['reads'][0]['hex']) if rr.get('reads') else b''
+        req_z = u8_signed(d.read(BUF + 252, 12))
+        return u8_signed(b[:12]), b[12] if len(b) == 13 else None, req_z
+
+    if phase == '--phase1':
+        print('=== PHASE 1: live verification + NVRAM setup ===', flush=True)
+        for addr, sec in ((0x61048dc5, 'hookC3DAllow'), (0x60b129df, 'hookVDPack'), (0x60cc23fe, 'hookVDPack2'),
+                          (0x61046648, 'hookStrokePaint'), (0x60540c39, 'hookP'), (0x60ba9c4f, 'hookM'),
+                          (0x6006356f, 'hookS'), (0x60063401, 'hookG'), (0x611a4a6f, 'hookWDec'),
+                          (0x611a4ae6, 'hookWInc'), (0x6045f8ab, 'hookLVZones'), (0x611a91b2, 'hookReset'),
+                          (0x603f6932, 'hookRefresh'), (0x603e7f33, 'hookPostWrite'), (0x611aed43, 'hookCtor5028')):
+            blob = open(os.path.join(bdir, sec + '.bin'), 'rb').read()
+            got = d.read(addr, len(blob))
+            check('%s at 0x%08x' % (sec, addr), got == blob)
+        check('section end word 1 = 0x60349990', struct.unpack('<I', d.read(0x60045f05, 4))[0] == 0x60349990)
+        check('cc2_rect_m0_lcd (384x384 @ 368,112)', d.read(0x612cb874, 8) == struct.pack('<4H', 384, 384, 368, 112))
+        check('cc2_fill_alpha_020 (0.2f)', d.read(0x61046690, 4) == struct.pack('<f', 0.2))
+
+        allow_res = {k: hitreg(d.call(C3D_ALLOW, d0=k, frame=(0, 0), limit=20000), 'd0') for k in (0, 1, 2, 3, 9)}
+        check('C3D_ALLOW allows {0,1,2,9} rejects {3}',
+              allow_res[0] == 1 and allow_res[1] == 1 and allow_res[2] == 1 and allow_res[9] == 1 and allow_res[3] == 0,
+              allow_res)
+
+        a = V.Inst(port, tok)
+        check('goto Picture Mode page', a.goto_pm(), a.state())
+
+        print('--- Step 1: Dial all 5 profiles, check Sharpness/Contrast rows & 5028 wheel ---', flush=True)
+        for m, info in PROFILES.items():
+            if d.setting(111) != m:
+                n = a.select(m)
+            else:
+                n = 0
+            time.sleep(0.35)
+            check('select(%d %s): d.setting(111)==%d, engine 38017==11, UI 38017==9' % (m, info['name'], m),
+                  d.setting(111) == m and pget(38017, 0) == 11 and app_pget(38017, 0) == 9 and r(902) == info['p902'] and r(967) == info['p967'],
+                  (d.setting(111), pget(38017, 0), app_pget(38017, 0), r(902), r(967)))
+
+            # Test left-bar Sharpness (DOWN x1 -> main +1 gives +1) and Contrast (DOWN x2 -> main -1 gives -1)
+            s_id, c_id = info['sharp'], info['contrast']
+            w(s_id, 0); w(c_id, 0)
+            c.key('down'); time.sleep(0.35)    # row 1: Sharpness (7)
+            c.dial('main', 1); time.sleep(0.45)
+            s_after_inc = r(s_id)
+            s_eff = r(7)
+            c.key('down'); time.sleep(0.35)    # row 2: Contrast (8)
+            c.dial('main', -1); time.sleep(0.45)
+            c_after_dec = r(c_id)
+            c_eff = r(8)
+            check('  %d left-bar rows live-update %d->7 (%d) and %d->8 (%d)' % (m, s_id, s_after_inc, c_id, c_after_dec),
+                  s_after_inc == 1 and s_eff == 1 and c_after_dec == -1 and c_eff == -1,
+                  (s_after_inc, s_eff, c_after_dec, c_eff))
+
+            # Row 3: Wheel (5028)
+            d.probe(pcs=[0x60424ecc, 0x6042517a, 0x6042065d])
+            d.hits(20000)
+            c.key('down'); time.sleep(1.3)
+            dhits = d.hits(20000).get('hits', [])
+            d.detach()
+            got_vd = any(hitreg(x, 'pc') == 0x60424ecc and hitreg(x, 'd0') == 5 for x in dhits) and any(hitreg(x, 'pc') == 0x6042065d and hitreg(x, 'd0') == 2 for x in dhits)
+            live_rect = struct.unpack('<12H', d.read(0xa341ecc4, 24))
+            check('  %d DOWN x3 enters 1.5x C3D wheel and KEEPS 111=%d' % (m, m),
+                  got_vd and live_rect[4:8] == (384, 384, 368, 112) and d.setting(111) == m,
+                  (got_vd, live_rect[4:8], d.setting(111)))
+
+            # Quick dial test inside wheel on Profile 1 (54) and Myset4 (57)
+            if m in (54, 57):
+                w(615, 0); w(616, 0)
+                c.dial('sub', 1); time.sleep(0.35)    # hue -> 11
+                c.dial('main', 1); time.sleep(0.35)   # zone 11 -> +1 (or -1 depending on H3/616 dir)
+                z11_val = r(info['zones'][11])
+                z11_prop = pread(63210, 11)
+                z11_cache = u8_signed(d.read(ZONES + 11, 1))[0]
+                check('  %d wheel edit zone 11 updates storage=%d, 63210[11]=%d, cm_zones[11]=%d, keeps 111=%d' % (m, z11_val, z11_prop, z11_cache, m),
+                      r(615) == 11 and z11_val != 0 and z11_val == z11_prop == z11_cache
+                      and d.setting(111) == m and r(902) == info['p902'] and r(967) == info['p967'],
+                      (r(615), z11_val, z11_prop, z11_cache, d.setting(111), r(902), r(967)))
+            c.key('ok'); time.sleep(0.8)
+            a.goto_pm()
+
+        print('--- Step 2: Populate 5 distinct 12-zone + Sharp/Contrast patterns & verify live isolation ---', flush=True)
+        for m, pat in EXPECTED_PATTERNS.items():
+            info = PROFILES[m]
+            for i, z in enumerate(pat['zones']):
+                w(info['zones'][i], z)
+            w(info['sharp'], pat['sharp'])
+            w(info['contrast'], pat['contrast'])
+
+        # Cycle across all 5 profiles via UI dial and confirm live ISP properties/packets switch cleanly
+        a.select(1); time.sleep(0.3)
+        for m in (21, 54, 55, 56, 57):
+            a.select(m); time.sleep(0.45)
+            pat = EXPECTED_PATTERNS[m]
+            info = PROFILES[m]
+            p_z = [pread(63210, k) for k in range(12)]
+            c_z = u8_signed(d.read(ZONES, 12))
+            vd_z, _, req_z = vd_read()
+            check('switch -> %d: 63210, cm_zones, vd_fill_13, cc2_fill & 7/8 match profile (tone 383/690/382=0)' % m,
+                  p_z == pat['zones'] and c_z == pat['zones'] and vd_z == pat['zones'] and req_z == pat['zones']
+                  and r(7) == pat['sharp'] and r(8) == pat['contrast'] and pget(38017, 0) == 11
+                  and r(383) == 0 and r(690) == 0 and r(382) == 0,
+                  (p_z[:4], c_z[:4], r(7), r(8), pget(38017, 0), r(383), r(690), r(382)))
+
+        # Verify no cross-contamination across all 5 storage banks
+        clean_all = True
+        for m, pat in EXPECTED_PATTERNS.items():
+            info = PROFILES[m]
+            if [r(sid) for sid in info['zones']] != pat['zones'] or r(info['sharp']) != pat['sharp'] or r(info['contrast']) != pat['contrast']:
+                clean_all = False
+        check('all 5 storage banks hold independent values simultaneously', clean_all)
+
+        print('--- Step 3: Long-press OK reset in Profile 2 (55) resets ONLY Profile 2 ---', flush=True)
+        a.select(55); time.sleep(0.4)
+        c.key('down'); time.sleep(0.3)
+        c.key('down'); time.sleep(0.3)
+        c.key('down'); time.sleep(1.2)
+        c.dial('sub', 1); time.sleep(0.35)
+        c.dial('main', 1); time.sleep(0.35)
+        c.key('ok', hold=2.5); time.sleep(1.0)
+        z55 = [r(sid) for sid in PROFILES[55]['zones']]
+        other_ok = all(
+            [r(sid) for sid in PROFILES[om]['zones']] == EXPECTED_PATTERNS[om]['zones']
+            for om in (21, 54, 56, 57)
+        )
+        check('long-press OK in 55 resets ONLY 55 zones to 0 (keeps 55 S/C & other 4 profiles)',
+              z55 == [0]*12 and [pread(63210, k) for k in range(12)] == [0]*12
+              and r(904) == EXPECTED_PATTERNS[55]['sharp'] and r(907) == EXPECTED_PATTERNS[55]['contrast']
+              and other_ok,
+              (z55[:4], other_ok, r(904), r(907)))
+        c.key('ok'); time.sleep(0.7)
+
+        # Re-populate Profile 2 (55), then switch to Profile 4 (57) and cycle Menu->OK to flush NVRAM cleanly
+        for i, z in enumerate(EXPECTED_PATTERNS[55]['zones']):
+            w(PROFILES[55]['zones'][i], z)
+        a.goto_pm()
+        a.select(57); time.sleep(0.5)
+        c.key('menu'); time.sleep(0.8); c.key('menu'); time.sleep(0.8); c.key('ok'); time.sleep(1.0)
+        check('settled in 57 before power-off flush', d.setting(111) == 57 and r(7) == 1 and r(8) == 1,
+              (d.setting(111), r(7), r(8)))
+        c.power(0)
+        for _ in range(40):
+            time.sleep(1.5)
+            try:
+                s = c.status()
+            except Exception:
+                break
+            if s.get('phase') != 'running':
+                print('   power-off saved NVRAM cleanly (phase=%s, error=%s)' % (s.get('phase'), s.get('error')), flush=True)
+                break
+        print('--- RESULT (--phase1): %s ---' % ('PASS' if not fails else 'FAIL (%d failed)' % len(fails)), flush=True)
+        for f in fails:
+            print('   -', f)
+        return 1 if fails else 0
+
+    else:
+        print('=== PHASE 2: COLD BOOT FROM SAVED NVRAM ===', flush=True)
+        # Check immediately on cold boot before moving ANY dial!
+        p4_pat = EXPECTED_PATTERNS[57]
+        p_z = [pread(63210, k) for k in range(12)]
+        c_z = u8_signed(d.read(ZONES, 12))
+        vd_z, _, req_z = vd_read()
+        check('cold boot active mode == 57 (Myset4) via D111 reverse lookup', d.setting(111) == 57, d.setting(111))
+        check('cold boot auto-promoted node 11 & hydrated cm_zones + 63210 + 7/8 without dialing',
+              pget(38017, 0) == 11 and app_pget(38017, 0) == 9 and flags() == {'armed': 1, 'node11': 1, 'guard': 0}
+              and pread(63153, 0) == 2 and p_z == p4_pat['zones'] and c_z == p4_pat['zones']
+              and vd_z == p4_pat['zones'] and req_z == p4_pat['zones']
+              and r(7) == p4_pat['sharp'] and r(8) == p4_pat['contrast']
+              and r(383) == 0 and r(690) == 0 and r(382) == 0,
+              (pget(38017, 0), flags(), pread(63153, 0), p_z[:4], c_z[:4], r(7), r(8)))
+        d.write(BUF, 'aa' * 12)
+        lv_boot = d.dbg({'op': 'call', 'fn': hex(0x6045f8ab), 'regs': {'a0': BUF, 'a2': 0x12345678},
+                         'frame': [0, 0], 'stops': [hex(0x6045f8b8)], 'read': [[BUF, 12]], 'limit': 20000})
+        lv_bytes = bytes.fromhex((lv_boot.get('result', lv_boot))['reads'][0]['hex'])
+        check('cold boot LV 2948B packet receives Profile 4 12 zones without dialing',
+              u8_signed(lv_bytes) == p4_pat['zones'], u8_signed(lv_bytes))
+
+        all_persisted = True
+        bad_bank = None
+        for m, pat in EXPECTED_PATTERNS.items():
+            info = PROFILES[m]
+            gz = [r(sid) for sid in info['zones']]
+            gs, gc = r(info['sharp']), r(info['contrast'])
+            if gz != pat['zones'] or gs != pat['sharp'] or gc != pat['contrast']:
+                all_persisted = False
+                bad_bank = (m, gz[:4], gs, gc)
+        check('ALL 5 profiles (zones + sharp + contrast) survived NVRAM cold boot', all_persisted, bad_bank)
+
+        print('--- Mode ring & leaving to stock mode ---', flush=True)
+        a = V.Inst(port, tok)
+        a.goto_pm()
+        n1 = a.select(1)
+        check('leaving 57 -> 1 (Natural) releases engine to stock node 2',
+              n1 > 0 and d.setting(111) == 1 and pread(38017, 0) == 2 and flags() == {'armed': 0, 'node11': 0, 'guard': 0},
+              (n1, d.setting(111), pread(38017, 0), flags()))
+
+        for t in (21, 54, 55, 56, 57, 63, 9, 1):
+            n = a.select(t)
+            check('ring dial -> %d (%d detents)' % (t, n), n > 0 and d.setting(111) == t, (n, d.setting(111)))
+            time.sleep(0.35)
+
+    st = c.status()
+    check('camera still running, no error', st.get('phase') == 'running' and not st.get('error'), st)
+    print('--- RESULT (%s): %s ---' % (phase, 'PASS' if not fails else 'FAIL (%d failed)' % len(fails)), flush=True)
+    for f in fails:
+        print('   -', f)
+    return 1 if fails else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

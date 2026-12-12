@@ -1,0 +1,2789 @@
+// S-CAMAPP: the camera application (CA_MAIN, task 58) running natively in every play session, with the stand-ins it
+// needs below it. docs/om1-shutter-spec.md section 7 has the evidence (items 14 to 22 and on). The application maps the
+// keys and takes the GUI from power-on to the shooting screen itself (the lab's own stand-ins for it, S-CAMSEQ and
+// S-KEYMAP, are gone).
+//
+//   S-CAMAPP   the event broker init 0x502a48b6 and then the boot chain's HighLevel steps (create 0x50ab222a, init
+//              0x50ab22bc, called at 0x501e9dbc / 0x501e9dd1), in the start tasks' order (docs/hle-gaps/4.6.md 4.6.3),
+//              with the components (control camapp 2) act_tsk(57) (HIGHLEVEL_MAIN
+//              0x50ab2293: the OXF main thread's event loop, which every HLS reactive's events wait for), act_tsk(58); the task entries they start are allowed,
+//              the places the application reads module 9's state join S-TAKEOVER's readers, its output-device read
+//              joins S-PROP's sites
+//   S-LONGTIMER the system timer module's long timers: the HLS timer service hands timers of 1000 ms and more to it
+//              (api_system.c 0x5041fd71 / 0x5041fd0d: timer number, ms; 0 ms stops), and the module publishes event
+//              0x03010000 | number when one runs out (the HLS timer 3..: 0x0301003x). The module does not run, so the
+//              application's 3 s and 1 s timers never ran out; S-LONGTIMER publishes the event (0x50025095) once the
+//              lab time is due
+//   S-BOOTDONE (control camapp 2 only) the HLS components' boot completion: the camera base (Cab_CameraBase, vtable 0x60ef0b88) and the
+//              still-shooting category (CtgStl_StillImageShooting, 0x60ef81d0) wait in their state 3 for event 415,
+//              which the application's own HighLevel init sends as TRA 415 through the transaction exec (the event
+//              of vtable 0x60dca154 built at 0x50ab2dda, the exec at 0x50ab2def, X), and S-TRAACK answered it at the
+//              exec (with S-RPC in the receiver's place; control camapp 3 runs both natively); S-BOOTDONE
+//              dispatches 415 to each that waits there, and 420 (the shooting mode, as OlyHfwOpeComRsbChangeMode makes it for mode
+//              0x10000; its RSB request reaches the components through S-RPC's other entry, 0x50ac734c) to the camera
+//              base waiting in its state 11. The camera base then creates the shoot mode
+//              (ModSht_ShootMode), which creates the category, which creates Cmp_ShootingComponent. The sub-CPU status
+//              read 0x5012b8b7 the component's constructor makes (SCPU 0x98e000c0 / 0xd0, not in the lab's SCPU) returns 0.
+//              Off by default: with the components running the GUI shows its shooting panel over a black image area
+//              (disp_shooting 1, docs/om1-shutter-spec.md section 7 item 40), why is ?
+//   S-CPU3     (control camapp 2 only) the posts the running components make to CPU 3 (the display API's remote calls, api_disp.c 0x503e8bff ->
+//              the inter-CPU post 0x50035b28, ring [3][0], function 0x5002587a) are taken off the ring and acknowledged
+//              after each step, as if CPU 3's task had run them; nothing they ask for is done (the lab has no CPU 3)
+//   S-MODACK   every request the application's API sender posts (OlyQeWr returning to 0x503eba07) to a module queue
+//              is answered after the step with [status 0, token = word 1, word 3] to the reply queue in its word 0
+//              (the layout of DISPLAY's replies, 0x501c48bf); every synchronous send (0x5002e39d) the lab's own stand-in
+//              refuses returns E_OK. Nothing a module would write back is written. The message is taken, as the
+//              module's task would take it off its queue: OlyQeWr returns E_OK without putting it in the kernel's
+//              queue, which no task reads (until 2026-11-10 it was put there: PLAY_EXEC's queue holds two, and
+//              camapp 3's third play request blocked the OXF main thread for good, docs/hle-gaps/4.3.md 4.3.2). The
+//              queues whose module the lab runs leave S-MODACK (install(): FILECLBK, UI_OUT_EXEC, AUD_EXEC, the
+//              native lens's LENS_EXEC and LENS_COMMAND, TAKE's with --take probe)
+//   S-MODPOST  (E143; E146 and E147 the two posts the lab reaches, by takeRequests) the posts to S-MODACK's
+//              queues from elsewhere than the API sender that the module's task would take (MODPOST_E143;
+//              docs/hle-gaps/4.1.md 4.1.11 enumerates the senders): the API layer's direct posts to TAKE_EXEC,
+//              TAKE_FUNC and ZOOM_EXEC and 0x503a05fb's TAKE_FUNC command 29, of which the lab reaches two under
+//              control camapp 3 (TAKE_FUNC 29 at the start, TAKE_EXEC 5 from the take API at S2); none names a reply
+//              queue, so none is sent. OlyQeWr returns E_OK without putting the message in the kernel's
+//              queue (until 2026-11-10 those two stayed there, one message each). Any other such post stays in the
+//              queue, recorded, and the blocked-send guard names it when the queue is full (play.mjs check_sends)
+//   S-TAKERDY  (E143, E146, E147: takeRequests; control camapp 3 without --take probe) what TAKE_MAIN sends
+//              beyond S-MODACK's status for the take requests the sequence's take capability makes of TAKE_EXEC
+//              (TAKERDY_E143; docs/hle-gaps/4.1.md 4.1.12): the take-ready request's reply is followed by TAKE's module
+//              event 0x04080032, from which the application builds the sequence's TakeReadyFinish (794), and the
+//              take-picture request (command 11), which TAKE_MAIN answers once the picture is taken, is taken and not
+//              answered. The stop of a take-ready
+//              (command 7) keeps S-MODACK's reply, TAKE_MAIN's own status 0, from which the take capability builds
+//              StopTakeReadyDone (793) and the sequence returns to its standby
+//   S-TAKEPIC  (with S-TAKERDY, on with control camapp 3, E143's default since 2026-12-03: the session option
+//              camapp_take_reply, Player.take_reply; docs/hle-gaps/4.1.md 4.1.16, 4.3.md 4.3.30) the take-picture request (command 11) answered with TAKE_MAIN's own reply once the lab's
+//              picture of the request's shot is recorded: the shot is the application's (the packet's +0, which
+//              CapBuf_TakeBuff allocated natively through api_rec), so H-SHOTALLOC takes it instead of allocating a
+//              second one and leaves its free to the application; H-TAKEFILLS fill it (the EXIF set among them),
+//              REC records it, and then S-MODACK's reply {0, token, packet} goes to the request's reply queue, the
+//              message TAKE_MAIN's still states send from their token-69 handler 0x503b6e00 through 0x50399c4f (D).
+//              The sequence then takes TakePictureDone (791) in phase 106 and the rec view reads the shot's record
+//              natively (X). Since 2026-12-02 (docs/hle-gaps/4.1.md 4.1.17) a release whose take-picture request
+//              S-TAKEPIC holds is the native sequence's alone: S-RELSEQ posts none of S2's callbacks for it, and the
+//              lab's picture is recorded at the capture's end (the exposure time after S2, or after the request
+//              where it comes with no S2 in its step, as a touch release's does: 4.3.md 4.3.40; as S-RELSEQ's
+//              END_SHOOTING_PICTURE was; I), followed by the reply and S-TAKECMPL's event
+//   S-TAKECMPL (with S-TAKEPIC; docs/hle-gaps/4.1.md 4.1.17) TAKE's module event 0x04080033 after the take-picture
+//              reply, as StlEnd2's deferred function 0x503b409c posts it (0x503b41ef: 0x502ce5e6 with the queue word
+//              0x62a4b5b4, which Standby's command 11 copies from the packet's +4, 0x503b790c, and parameter 0; D):
+//              the 12 bytes {u16 0, 0x04080033, 0} to the queue the packet names (6). The application's event
+//              framework hands it to CapTak_NotifyTakeComplateObserver (vtable 0x60e67cb4, registered for the code at
+//              0x50bc9cf1), which sends CapTak_Take event 124; its case 0x50bca7ab notifies the subject at +2680, where
+//              the record controller's CmpSts_ObserverNotifyTakePictureComplete listens, and the sequence takes
+//              TakePictureComplete (790) in phase 106 and goes on natively to STANDBY (X). On E146 and E147 the event
+//              and the packet's offset are the rule's reads (takeComplete; docs/hle-gaps/4.1.md 4.1.19)
+//   S-TAKEFREE (with S-TAKEPIC, E143, E146 and E147 by the rule takeFree; docs/hle-gaps/4.1.md 4.1.19, 4.1.21) REC_IMAGE's take-free module event 0x040800f0 for
+//              the application's still record request (REC_EXEC_MAIN command 16), published before S-MODACK's reply:
+//              the record controller's CmpSts_ObserverNotifyTakeFree builds TakeFree (788), and the application frees
+//              the shot natively at the next S1 (TAKEFREE_E143's comment). S-RECVIEW on S-TAKEPIC's native route
+//              follows the sequence's own REQUEST_DISPLAY_RECVIEW and END_RECVIEW (CBS_REQUEST_DISPLAY_RECVIEW)
+//   S-AFRESULT (with S-TAKEPIC, E143, E146 and E147 by the rule afResult; docs/hle-gaps/4.1.md 4.1.18, 4.1.21) TAKE_FOCUS's AF result at a half press: the module
+//              event 0x04040024 (in focus) or 0x04040025 published through 0x50025088, as the AF library's result
+//              callback 0x509ad97d publishes it before the take-ready's end (AFRESULT_E143; D). The sequence takes
+//              CapAFL_Notify_OK / NG (781 / 780) in its READY and posts END_FOCUS itself, so S-RELSEQ leaves S1 (X)
+//   S-DISPQ's replies (with the application): the replies the DISPLAY loop sends to queue 6 while S-DISPQ runs it
+//              (play.mjs, 0x501c490c / 0x501c496d), which S-DISPQ records, go to queue 6 after the step, each followed
+//              by a settle: the application's event task (entry 0x50abbf0c) reads that queue (0x503ebf63), and a reply
+//              (id 0xf0000000 | slot << 16) frees its request slot's buffer (0x503ea264 -> 0x503ebae0 -> free at
+//              0x503ebb3f, the 192 bytes 0x503eb91b allocated). Recorded only, every request's buffer stayed allocated
+//              (X: 6 blocks a pass of S1, S2, the menu and playback; docs/hle-gaps/4.4.md 4.4.2). That the camera's reply
+//              comes before the requester's next step is I (DISPLAY outranks the GUI)
+//   S-DISPSYNC the release of the GUI's synced display updates: while the application's sync word for a panel is
+//              set (CameraCommon::setDispSync, which E137's GUI asks for at the start), the GUI's update sends the
+//              display manager a request of type 3, which leaves its buffers pending until an image sync names the
+//              device (fact display.sync, src/fw/facts.mjs displaySync, which has the evidence). Their one sender, the
+//              shooting sequence's stopRecView, does not run in an idle session, so E137's screen stayed one colour
+//              and then showed only its wait clock (X). After the step (or idle slice) the lab releases each device
+//              with such a request: the sync words of both panels cleared through the application's setter, as
+//              stopRecView does, then the image sync of the fact's kind, the one whose event the manager takes in the
+//              state the type-3 request leaves, which commits the pending buffers (D, displaySync has the manager's
+//              table): kind 1 with the setter's both-panel value 2, and on the E118 family's display sync modules kind
+//              0 with one call per panel (0, 1); on E120's record form the request's type (5, its async update) and
+//              device are the record's fields, and the release passes a record of code 18, kind 0's, and the device
+//              (the fact's record). stopRecView's kind 2 is not taken in that state: under it E137's screen came only
+//              with its GUI's next update, a 250 ms redraw of a blinking item that the clear made an ordinary request,
+//              and E125's GUI, which sends no further update, kept a one-colour frame (X); E122's composite had no OSD
+//              plane enabled (X). The camera releases it with the image's next update: on the E118 family
+//              DevDpc_DispCtrlBase's imageUpdate() clears a panel's sync word after its image update once
+//              api_disp_Disp_Get_Wait_State answers 0, as setThroughPermit() and the still shooting component's
+//              rcvShtDrawThrough() do (D, docs/model-survey.md finding 100); the lab runs no image update and releases
+//              at the step's end (I: the camera's first one comes with its through image's start)
+//   S-RVSTANDBY the rec view component in standby: the shooting components' RecView, which does not run, would
+//              store its standby state (1) in the application's state word as its entryStandby does (fact recview,
+//              src/fw/facts.mjs recViewStandby, which has the evidence); the word starts at 0, which getRecViewState
+//              takes for a rec view. E142's GUI asks SubAppMdlRecview::isRecviewOn at the start (docs/model-survey.md has
+//              the addresses); with the word 0 it posted EVT_REC_DISP_RECVIEW (index 155, 0xf005) where E137's posts
+//              EVT_REQ_REC_DISP_INFO, and drew the rec view's items only ("4:3 RAW"), so its screen stayed one colour
+//              under S-DISPSYNC (X). Set before the application starts; with it E142 draws its shooting screen (X).
+//              That the camera's component is in standby at the start is I (its other states are a shot's rec view)
+//   S-TRAACK   the HLS transaction layer's synchronous exec (0x50af7cb9 by calls, 0x50af7cbe by call) returns 0: no
+//              local handler is ever registered (the request that would add one is never built, on the camera too), so
+//              every transaction takes the remote path to the active state's components, where the shooting component
+//              CmpSht_ShootingComponent_NEW answers TRA 990 and 991; it runs only with the HLS components (camapp 2),
+//              and the remote channel answers 0xf0000001 (docs/hle-gaps/4.1.md 4.1.2, D). The request is consumed as the
+//              exec consumes one itself: its senders allocate it (operator new) and leave it to the exec, which deletes
+//              it through its own vt[1] (the event's delete, which honours its delete-after-consume flag) where a
+//              local handler took it or no receiver is there, and hands it to the receiver on the remote path (D); so
+//              S-TRAACK, in the remote receiver's place, deletes it through vt[1] natively before it returns (I: that
+//              the receiver deletes it once dispatched). Without it every request stayed allocated (X: about 5 blocks
+//              a second on the idle shooting screen, getHistogramData's 40-byte events)
+//   S-RELSEQ   the modules' notifications of a release, as the callbacks the HLS shooting reactive posts for them
+//              (0x50af4451, CBC_SHOOTING_COMMON): S1 down -> START_FOCUS, END_FOCUS(1, or 0 when the S-SCENE live view
+//              is on and nothing focusable is under its AF point); S2 down -> START_SHOOTING_PICTURE, START_EXPOSE, then
+//              after the exposure time (S-SCENE's shutter in use, else 1/125 s) END_EXPOSE, END_SHOOTING_PICTURE,
+//              START_RECVIEW, and END_RECVIEW 500 ms of lab time later, then START_THROUGH_IMAGE_PROCESS, the through
+//              image's restart after the rec view: the reactive posts it for the notification 1366 (its handler
+//              0x50af4a63), which the through image capability and the sequence parts build (CapThr_ThroughImage,
+//              CmpSqp_SequencePartsBase: the builder 0x50af2daf's callers 0x50bd2488, 0x50c87ef1, 0x50cacf6b, D); that
+//              it comes right after the rec view's end is I. The GUIs of the E118 family, E142, E140, E130, E133,
+//              E145, E129 and E132 leave their rec view's display on it alone (EVT_REQ_REC_DISP_INFO 0xf001,
+//              docs/model-survey.md finding 69): without it their screens kept no OSD after S2 (X). When the
+//              application starts its function
+//              RECORDING_MOVIE (27; observed at 0x51068e37, past its checks), the recording starts (START_READY_MOVIE,
+//              END_READY_MOVIE, START_SHOOTING_MOVIE, START_RECORDING_MOVIE, then UPDATE_SHOOTING_TIME(seconds) every
+//              second); the next REC press ends it (STOP_SHOOTING_MOVIE, END_RECORDING_MOVIE: while recording the
+//              application starts no function on the key). The application takes only the callbacks in its translation
+//              table (0x5108226d, keyed by id - 2 at 0x613062e0): UPDATE_RECORDING_TIME (234) is not among them, and
+//              without START_SHOOTING_MOVIE the GUI shows nothing while recording. During the movie the shooting phase
+//              query (0x50ab57e9, 100 with no sequence controller) answers the phases the shooting component's sequence
+//              would enter (MOVIE_PHASE), so getMovieState is 1 and the GUI lays out its REC mark and recording time.
+//              Which notification each module sends, and when, is not known: the order follows the callbacks' names.
+//              On E143, E146 and E147 S1's focus callbacks follow the focus mode as the sequence parts' own test does
+//              (HALF_AF's comment): in MF, or with the half-press AF off, none is posted. Under control camapp 3
+//              with S-TAKEPIC an S2 whose take-picture request is held posts nothing (the native route, S-TAKEPIC's and
+//              S-TAKECMPL's comments; docs/hle-gaps/4.1.md 4.1.17), an S1 whose take-ready S-TAKERDY finishes posts
+//              none either (S-AFRESULT, 4.1.18), and since 2026-12-03 S-RELSEQ is retired on that route
+//              altogether (relseq_retired; docs/hle-gaps/4.1.md 4.1.21): no S1 or S2 callback without a take request
+//              in the step, a movie an error. Its role is control camapp 1's (and camapp 3's without S-TAKEPIC): there
+//              no HLS component runs, and the callbacks' notifications have no builder outside the components (4.1.3).
+//              Since 2026-12-03 E143's default is control camapp 3 with S-TAKEPIC (CAMAPP_DEFAULT; 4.3.30), so there
+//              S-RELSEQ is retired on the default path; camapp 1 (--camapp 1, and every other body's default) keeps it
+//   S-SEQSTANDBY (E143, control camapp 1 (--camapp 1 since 2026-12-03), where no sequence controller exists) the sequence parts' standby at
+//              OlyHfwOpeShoot's gate 0x50ab5f6f (STANDBY_GATE_RETURN's comment): the gate's phase query answers 101
+//              while S-RELSEQ's release sequence is at rest, so Shooting::setFocusModeChange writes MODE_AF_CHANGE
+//              and the AF mode follows the Fn lever
+//   S-SHUTTERSND (a host that plays sound: PlaySession.audio, src/lab/audio.mjs) the mechanical shutter's sound,
+//              which on the camera is the mechanism's, synthesized (src/lab/shuttersnd.mjs): an open click at each
+//              release's START_EXPOSE and a close click at its END_EXPOSE's due time, the shutter time in use later
+//   S-AFLOCK   (E143, while UI_OUT runs: H-UIOUTSTART) the AF lock as the shooting sequence, the take capability and
+//              the AF module would hold it, fed from S-RELSEQ's focus callbacks (see TAKE_STATUS_SET): S1 down sets
+//              the still sequence's READY bit in the shared take status, END_FOCUS(OK) its READY_FINISH bit and the
+//              take information's isFocus, and the AF module's state getter answers indicator 1; S1 up clears them.
+//              Where S1 runs no AF (HALF_AF's comment) READY_FINISH's bit follows READY's at once, with no isFocus,
+//              no indicator and no AF lock callback.
+//              It also posts the AF lock's callback, CBS_AF_LOCK(1) after END_FOCUS(OK) and CBS_AF_LOCK(0) at S1 up,
+//              whose 0 re-arms the GUI's beep (CBS_AF_LOCK's comment). The application's own changedFocus then plays
+//              the AF beep natively down to UI_OUT's sound request and, with the audio hardware, to the audio port
+import { FirmwareError, where, runtime, disasm, SP } from './hle.mjs';
+import { OPENED_WORD, HDMI_MASK, VSC_CHANNEL, PROP_GET, OLYQERD } from './display.mjs';
+import { AssertionError } from './errors.mjs';
+import { RPC_ENTRIES, bootFacts } from './menu.mjs';
+import { packRegs } from './sim.mjs';
+import { pack, unpack } from '../util/bytes.mjs';
+import { hex, hex8 as h8 } from '../util/hex.mjs';
+import * as SC from './scene.mjs';
+import { jpegOfFrame } from './jpeg.mjs';
+import { HlsMedia, MEDIA_NO_MOUNT, MEDIA_NOT_PRESENT, MEDIA_OK } from './media.mjs';
+import { SubjectFrames } from './subject.mjs';
+import { MdetDl } from './mdet.mjs';
+import { ShutterSound } from './shuttersnd.mjs';
+import { TakeProbe, THR_TAKEOVER, answerQueue } from './take.mjs';
+import { dispsyncFacts, observeDispsync, releaseDispsync } from './dispsync.mjs';
+import { PlayModule } from './playmod.mjs';
+import { A, MODEL, ON_LAB_MODEL, MODEL_INFO, IMAGE_BASE, knob, fact, isUnmapped } from '../fw/model.mjs';
+import * as K from './kernel.mjs';
+import { RECVIEW_E143, CBS_E143, LENS_ZOOM_TABLE_E143, CARD_DETECT_E143, STILL_E143, DCF_COUNTS_E143, ERASE_E143, objectNameId, PC_PD_NAME, TAKE_REQUESTS_E143, TAKE_COMPLETE_E143, AF_RESULT_E143, HALF_AF_E143, TAKE_FREE_E143, valueAt } from '../fw/facts.mjs';
+import { FACTS } from '../fw/ports.mjs';
+//   S-CARD     a card in the SD slot. On a body whose file system runs natively (storage.mjs; MODELS card_fs)
+//              the card is a real block device (S-SDCARD) the firmware formats and mounts itself, and of S-CARD only
+//              these stay: the HLS media mount state (SD 0x60360bfc and 0x60360c08, read through 0x50aca51d by
+//              getMountState) is 8, as the HLS media layer would set it once the file layer reports the mount (the
+//              application's card check passes, errFactor 0, and the GUI's count check 0x511ffcc9 too); each picture
+//              taken (END_SHOOTING_PICTURE) is kept as the lab's record of its capture (images), and its file is
+//              written through the file module (S-RECFILE, storage.mjs) in place of REC_FILE, whose recording modules
+//              do not run (on every body since 2026-11-16 REC_FILE's own task records it, rec.mjs).
+//              Where REC's recorder or REC_FILE records it (storage.mjs record(), rec.mjs; dcf_db) the firmware's
+//              DCF database counts it at once, and the image count (IMAGE_COUNT) and playback's pictures are the
+//              database's; elsewhere S-CARD answers the count from its list and the database learns of the file at the
+//              next mount (none while the card is out of the slot, and a format from the menu clears them: media.mjs).
+//              The firmware counts the remaining shots
+//              (getAvailableShootCount's query 0x50419164) and the movie time (0x5042da58) from the card itself, and
+//              the card driver's detect state comes from the DCF process's card-in. On the other bodies the card has
+//              no file system: the driver's detect state of drive 0 (CARD_DETECT) is set to 2, inserted, so the drive
+//              status reports the card present and the GUI asks for the slot's count; the remaining-shots query (the
+//              module request getAvailableShootCount makes; src/fw/facts.mjs shotsQuery) answers card_shots
+//              (CARD_SHOTS unless bin/modelcheck.mjs's count probe sets it) less the images; the movie time query
+//              (the module request behind getMovieCountdownTime's time left, 0x503f3cf5, and the time code,
+//              0x503f3e4e) fills its 24-byte reply: +0 and +4 the time left in ms (CARD_MOVIE_S less the recordings'
+//              time), +12 the recording's time in ms, +16 its whole seconds (the time code; +20, the frame, 0). Set
+//              before CA_MAIN starts. An image is its number, its exposure and S-SCENE's scene at the capture. The
+//              file layer sees no card there (its drive status lacks the mount bit 0x1000); a build whose DCF remain
+//              count tests only the status's error bits (MODEL_INFO.dcf_mount_test, src/fw/models.mjs) gets the
+//              mount test at its error-bit test: with the mount bit clear the stand-in sets error bit 0, so the count
+//              returns as not mounted instead of reading the free clusters of a volume that does not exist
+//   S-MOVRATE  (fact card.movie_rate: E118) the MN103's DIVU by 0 in the native movie time query's record time,
+//              which divides by the movie info's frame rate without a test: that rate is 0 until a movie take or a
+//              movie's playback runs the movie recorder's set-up, on the camera too; the divide alone is stood in
+//              for, its quotient 0 (see the hook)
+//   S-PLAYSEQ  the play module's notifications of the HLS play requests (see RSB_EXECUTE); S-PLAYCOMP answers for the
+//              play component the HLS components would create (PLAY_COMPONENT); S-PLAYVIEW (play.mjs) shows the image;
+//              the synchronous getNumber (5) and getStillInfo (3) are answered from the image shown where PlyCom asks no
+//              component, the histogram (7) as empty
+//   S-LENS     (unless the lens runs natively, the default on E143, E146 and E147: src/lab/lens.mjs and S-LENSMCU,
+//              docs/hle-gaps/4.4.md 4.4.2, 4.4.3; OM_EMU_LENS=stand-in takes S-LENS there) a lens on the mount, the M.Zuiko 12-40mm F2.8 PRO: lens 0's attach
+//              flag (0xa32d4b9a, read by 0x50126a20) and its data-valid flag (0xa32d4b98, 0x50126a08) are 1, so getLensConnection (0x504106f8) answers 1 and
+//              the application leaves MF (S-AF on the screen, the AF target shown). Its record is the one the lens
+//              driver's init (0x502ac2ce) points 0xa32caa8c at (static 0xa3193780), filled as the driver fills it: the
+//              current STATE, CHARACTER and zoom-entry copies (0x502ac60b 0/1/2) written, then committed by the driver's
+//              own 0x502ac838 and 0x502acb96, the zoom entries 1..n-1 written at +1164 + 16 i; the field names and
+//              widths are the record dump's (0x50118662 STATE, 0x50118ab7 CHARACTER, 0x50118d20 CHARACTER_ZM). The
+//              values are I (the lens's published specification: 12-40 mm, F2.8-F22, as APEX x 256 apertures, 761 and
+//              2283, the unit 0x5057379f converts; the zoom steps LENS_ZOOM); the lens ID is the entry 0x1019 of the
+//              lens table (0x506ea4f3). The driver's derived values then run natively (0x502a63c2 apertures,
+//              0x50129a3e / 0x50129980 / 0x501299a2 focal lengths). No focus confirmation is drawn after END_FOCUS.
+//              Set before CA_MAIN starts
+//   S-ZOOMNO   (E129 and E132, the TG-5: fact lens.focal's zoom, src/fw/facts.mjs builtinFocal, which names the
+//              addresses: they are the TG-5's own, not E143's for the port) the built-in lens's zoom number byte is 1,
+//              the wide end, as the lens module's variable init stores it first (the boot's lens init calls it, D);
+//              the init is not run: it goes on to divide by a rate the lab leaves 0 (X). The focal length getter the
+//              EXIF set calls then runs natively at a capture (S-CARD's lens_focal: 4.5 mm). E145's getter reads a
+//              position word its lens setup writes 0, which the lab leaves 0: no stand-in there
+//              (docs/model-survey.md finding 158). Set before CA_MAIN starts
+//   S-EXPOSE   the brightness the exposure plan follows: the AE result the writer 0x50596187 writes when EXP calls back
+//              (the data objects 0xc12a, 0xc0ba, 0xc0ca, one per metering mode, I; the plan reads the one its metering
+//              mode picks, 0x505613ea) is set through the property setter 0x5004188b to the scene's brightness, BV =
+//              (EV100 - 5) x 256 (APEX x 256: the plan keeps Tv + Av - Sv = BV), and take_expose_calculate
+//              (0x50597e82) runs natively; its plan (0x62a919dc: +6 Tv, +10 Sv, +14 Av) is the camera's shutter,
+//              aperture and ISO on the screen and, with S-SCENE, the live view's and the captures' exposure. The
+//              scene is S-SCENE's when it has one, else its default (EV 12); the zoom step is the one nearest the
+//              scene's focal length. The camera meters the live view continuously (EXP's AE requests, not run,
+//              docs/hle-gaps/4.2.md 4.2.2): the lab plans once the application has started and again after each
+//              input on the shooting screen
+
+// BROKER_INIT: the event broker's init, which the boot chain calls through its wrapper (the port places it by
+// src/fw/facts.mjs brokerInit)
+// The control camapp a session runs when none is asked for (play's --camapp auto, the Player's camapp absent or 'auto'):
+// 3 on E143 since 2026-12-03 (docs/hle-gaps/4.3.md 4.3.30), with S-TAKEPIC (the Player's take_reply, on by default),
+// so S-RELSEQ is retired on the default path (4.1.21), and on E146 and E147 since 2026-12-05 (4.1.41, with their CPUs
+// 2 and 3 native); 1 on every other body (they are not followed under it). camapp 1 stays selectable for comparison
+// (--camapp 1, control camapp 1).
+export const CAMAPP_DEFAULT = ['E143', 'E146', 'E147'].includes(MODEL) ? 3 : 1;
+// the camapp number of a session option or a control's value: absent, null or 'auto' -> CAMAPP_DEFAULT
+export const camappOf = (v) => (v === undefined || v === null || v === 'auto' ? CAMAPP_DEFAULT : Number(v));
+
+export const HL_CREATE = A(0x50AB222A), HL_INIT = A(0x50AB22BC), BROKER_INIT = A(0x502A48B6), CA_MAIN = A(0x51049EBB);
+export const HL_MAIN = A(0x50AB2293);
+export const CA_TASK_ENTRIES = [CA_MAIN, HL_MAIN, A(0x50AB83F4), A(0x5108BA1B), A(0x50D9B388), A(0x50ABBF0C)];
+// the application's event task entry of the list above (two static tasks run it, docs/hle-gaps/4.4.md 4.4.2): with the GUI
+// task, the tasks a display switch's re-entry and the application's start run on (play.mjs chain_rest)
+export const CA_EVENT_TASK = CA_TASK_ENTRIES[3];
+// S-BOOTDONE: [name, vtable, dispatchEvent], the event classes' vtables (id at +4), the state word of the reactives
+const BOOT_OBJECTS = [['Cab_CameraBase', A(0x60EF0B88), A(0x50D744FC)], ['CtgStl_StillImageShooting', A(0x60EF81D0), A(0x50D97281)]];
+const EV_BOOT_DONE = [A(0x60DCA154), 415], EV_SHOOT_MODE = [A(0x60DCA2BC), 420], RX_STATE = 256, RX_EVENT = 104;
+const HLS_HEAP = A(0x62A00000), HLS_HEAP_END = A(0x62C00000), SCPU_STATUS = A(0x5012B8B7);
+const CPU3 = 3, CPU3_REMOTE_CALL = A(0x5002587A);
+// S-PLAYFACE (E146, E147; docs/hle-gaps/4.3.md 4.3.42; D unless tagged): the play module's face detection on a picture
+// (play_mdet_dl_detect_face: E146 0x518c8b00, E147 0x518d09e0), which OK in single playback under camapp 3 asks for
+// after the memory program's 640 x 426 picture of the image format 3079: the request of kind 9 (E146 0x50815f89,
+// E147 0x5081ff9d) through MDET's poster (E146 0x508160ce, E147 0x508200e2), which copies it into MDET's slot (the
+// kind its first byte; E146 0xa33a43c4, E147 0xa33a0318) and posts fn with the slot to CPU 3 (E146 0x5081623e, E147
+// 0x50820252); the caller then waits without a timeout for bit 0x80 of CPU 0's flag whose id is the halfword flag
+// (E146 0x50815f9b, E147 0x5081ffaf). On CPU 3 fn (0x50818609; kinds 1..7 and 9 queued for MDET_DL_REQ, 0x50818690,
+// the slot's mark cleared at 0x508186ba) and MDET_DL_REQ's kind 9 (0x5081886c -> 0x50819517: the network's mode 6,
+// the YC offer's run 0x50818d94, then the flag's bit 0x80 at 0x508195de..eb; E147 0x50821820) detect and answer.
+// With CPU 3 native (S-PLAYFACE's core-3 form, play_face_native) the post reaches core 3, where fn runs natively in
+// its IRQ 324 work; fn's jump table (E146 0x609ff748, E147 0x60a06b78, by the slot's kind 0..9) sends kinds 1..7 and
+// 9 to one body, queue (E146 0x50818690, E147 0x50820961): it queues the request for MDET_DL_REQ (call 0x5081652f /
+// 0x50820543), sets MDET_DL_REQ's flag through MDET's flag setter (E146 0x50868d31, E147 0x5086f985; the call
+// set_call E146 0x508186b2, E147 0x50820983, d0 the flag id, d1 the bits, a0 a log line) and clears the slot's mark
+// (0x508186b9..ba / 0x5082098a..8b). MDET_DL_REQ ends kind 9 with the same setter on the caller's flag and bit 0x80
+// (E146 0x508195de..eb, a0 3304; E147 0x50821820..2d, a0 2858: done_log)
+const PLAY_FACE = {
+  E146: { fn: 0x50818609, flag: 0x600431DA, bit: 0x80, queue: 0x50818690, set_call: 0x508186B2, done_log: 3304 },
+  E147: { fn: 0x508208DE, flag: 0x6004314C, bit: 0x80, queue: 0x50820961, set_call: 0x50820983, done_log: 2858 },
+}[MODEL] ?? null, PLAY_FACE_KIND = 9;
+const LONG_TIMER_SET = [A(0x5041FD71), A(0x5041FD0D)], MODULE_EVENT_PUBLISH = A(0x50025095), LONG_TIMER_EVENT = 0x03010000;
+export const CA_MODULE9_READERS = [A(0x50ABE026), A(0x50AF63F3), A(0x50ABB039), A(0x50ABA912), A(0x50AE0FA3), A(0x50AE138C), A(0x50AE1559), A(0x50AE1566), A(0x50AE15A2)];
+export const CA_PROP_SITE = A(0x50B76DBE);
+// the module-9 reads the native transaction path reaches (control camapp 3, X): the shooting component's set-up after
+// TRA 990 (0x50c78b35: state 2 takes CapThr's start at 0x50c78bc1, D), the application's second read in 0x50abb032,
+// made once the components have set the state to 0 (0x50ca4ae1), the two reads of 0x50d787f0 at the HDMI plug, and
+// the sequence parts' two reads, each a test for 3 alone: the STANDBY entry's (0x50c89da1 at 0x50c8a32e, on the way
+// back from END_WAIT while the word 0x60364954 is set, the through image's, from 0x50c9d590), which at 3 writes 0
+// (0x50c8a32c..0x50c8a33c, D; X: at a lens attach after a shot and at S1's release after a menu and a PLAY pass, the
+// state 0 both times, docs/hle-gaps/4.3.md 4.3.10), and the through start's (0x50ca435e at 0x50ca4a30, while 0x50cbcd07
+// answers non-zero: S1 held on the Super Control Panel's item, X). What they read is the components' own 0
+// (0x50ca4ae1, X), and no call of the setter 0x50ab6299 writes 3 there (docs/hle-gaps/4.1.md 4.1.12)
+export const CMP_MODULE9_READERS = [A(0x50C78BB4), A(0x50ABB044), A(0x50D78808), A(0x50D78815), A(0x50C8A335),
+  A(0x50CA4A37)];
+// --take native's kind 0 alone (4.1.30): 0x50ce6f8b, reached with module 9 in state 1 (X). Elsewhere it stays a scope
+// error: it acts on S-TAKEOVER's 2 (0x50ce6f8b..0x50ce6fab), and the unplug with the lever on stops there (4.3.43)
+export const CMP_MODULE9_READERS_KIND0 = [A(0x50CE6F8B)];
+// the target table at 0x606214a0 (docs/om1-shutter-spec.md 2.2) without DISPLAY (0x88), plus PC_PD_CMD_EXEC (0xcf):
+// E143's module queues by name, each the target table's entry at its target (src/fw/facts.mjs API_TARGETS_E143), which
+// a ported body's fact 'api.queues' gives from its own table (src/fw/facts.mjs apiTargets: its ids differ, E122's
+// XTC_APP_EXEC is 0x80; null where its table has no such target, E120's C3D). Until 2026-11-10 the lab read the
+// queues' id words in the static queue-id table through the port, which on the E118 family read another queue's id
+// for five of them and on ten other bodies for one to five (docs/model-survey.md findings 43 and 99)
+const API_QUEUES_E143 = { XTC_APP_EXEC: 0x76, PLAY_EXEC: 0x3F, TFT_EXEC: 0x64, TAKE_EXEC: 0x5A, REC_EXEC_MAIN: 0x47,
+  FILECLBK_UEXEC: 0x1F, ADJ_SLF_EXEC: 0x03, BC_EXEC: 0x09, UI_OUT_EXEC: 0x71, LENS_EXEC: 0x2E, ADJ_EXEC: 0x01,
+  TAKE_FUNC: 0x5E, ZOOM_EXEC: 0x7D, FCS_EXEC: 0x1B, PWR_EXEC: 0x7C, AUD_EXEC: 0x08, LENS_COMMAND: 0x31,
+  MOVE_MAIN: 0xAE, C3D: 0x98 };
+// PC_PD_CMD_EXEC, which no target names (D: E143's, E137's and E125's tables), by its name in the object-name table:
+// a ported body's fact 'api.pc_pd' (src/fw/facts.mjs objectNameId), null on a body without the name. Until 2026-11-10
+// the port's place of E143's id word gave it, which on E137 and E125, holding no such name, read REC_EXEC_PROGRESS
+// (0xd6) and FMEMEXEC (0xdc) (docs/model-survey.md finding 130)
+const PC_PD_E143 = 0xCF;
+export const MODULE_QUEUES = new Set([...Object.values(API_QUEUES_E143), PC_PD_E143]);
+// the same queues by their id words in the static queue-id table (0x600431c6, id n at +2(n - 1)), in MODULE_QUEUES'
+// order: on E143 they hold the table's ids and the object-name table's PC_PD_CMD_EXEC (module_queues checks it); on
+// another body none is read (the last one's place gave another queue on E137 and E125, finding 130)
+// (fact() gives undefined for a fact read as null, as for card.movie_rate below: `?? null` keeps pc_pd's null)
+export const pcPdQueue = () => fact('api.pc_pd', PC_PD_E143) ?? null;
+export const MODULE_QUEUE_WORDS = [A(0x600432B0), A(0x60043242), A(0x6004328C), A(0x60043278), A(0x60043252), A(0x60043202), A(0x600431CA), A(0x600431D6), A(0x600432A6), A(0x60043220), A(0x600431C6), A(0x60043280), A(0x600432BE), A(0x600431FA), A(0x600432BC), A(0x600431D4), A(0x60043226), A(0x60043320), A(0x600432F4), A(0x60043362)];
+const apiQueues = () => fact('api.queues', API_QUEUES_E143);
+// A body's API target table can name module queues E143's has no counterpart of (src/fw/models.mjs modack_queues:
+// [queue id, its name in the object-name table]; E132's CATEGORY_MAIN and LOGGER_MAIN): S-MODACK answers them too
+export function module_queues(image) {
+  const word = (a) => image[a - IMAGE_BASE] | image[a - IMAGE_BASE + 1] << 8;
+  const pc = pcPdQueue(), ids =[...Object.values(apiQueues()).filter((q) => q !== null), ...(pc === null ? [] : [pc])];
+  if (ON_LAB_MODEL && (ids.join() !== [...MODULE_QUEUES].join() || MODULE_QUEUE_WORDS.map(word).join() !== ids.join() || objectNameId(image, PC_PD_NAME) !== pc)) throw new Error('module_queues: E143 table is not MODULE_QUEUES');
+  const more = (MODEL_INFO.modack_queues ?? []).map(([q]) => q);
+  if (more.some((q) => ids.includes(q))) throw new Error(`module_queues: ${MODEL}'s modack_queues ${more.join(', ')} repeat a queue of E143's table (${ids.join(', ')})`);
+  return new Set([...ids, ...more]);
+}
+const OLYQEWR = A(0x5002C151), API_SEND_RETURN = A(0x503EBA07);
+// S-MODPOST (E143): the posts to S-MODACK's queues that do not come through the API sender, from code the
+// application's tasks run, that the module's task would take, by docs/hle-gaps/4.1.md 4.1.11, which enumerates every such
+// sender (D): [queue (apiQueues' name), OlyQeWr's return in the sender's wrapper, the 16-byte message {reply queue,
+// token, command, parameter}, the sender, the module's task]. Two are reached in the lab (X): TAKE_EXEC 5 at S2 and
+// TAKE_FUNC 29 at the start, both under control camapp 3; the others are read only (D). No message names a reply
+// queue (word 0 is 0), and TAKE's replies (0x502ce619, X: TAKE_FUNC's and TAKE_MAIN's in the probe; 0x502ce5e6) and
+// ZOOM's send nothing for word 0 = 0, so none is sent; what a handler would do besides is not done (as for S-MODACK's
+// answers).
+//   TAKE_EXEC: TAKE_MAIN receives every TAKE_EXEC message once its wait pattern holds the queue's bit
+//     (0x50399839..58) and runs its state's handler for the command, or for one its state lacks logs errlog
+//     0x25000e02 after two debug dumps (0x502ce33f, 0x502ce28b); the senders: the take API 0x50417cd9's control 0x40
+//     (0x50417efd), API 0x20014 (0x5040f040, by its kind 1..4: 17, 15, 14, 16), API 0x200a0 (0x504148dc) and API
+//     0x200eb (0x50418cdb), each through the API's direct post 0x503ebe46; 0x50399cac (API 0x2006b, 0x50411caa)
+//     through TAKE's send 0x502ce57b
+//   TAKE_FUNC: TAKE_FUNC receives every message (0x502cd1ca) and runs the command's handler (docs/hle-gaps/4.1.md 4.1.1);
+//     the senders: API 0x20071 (0x50411e33) and API 0x20139 (0x5041c726) and API 0x20014's kind 5 through
+//     0x503ebe46; 0x503a05fb (API 0x200ca, 0x50416123, called by CmpSqp_SequencePartsBase at 0x50c9d778) through
+//     0x502ce57b while TAKE's start-up flag 0x62a3f2bc is 0, which it then sets (the byte's absolute stores are that
+//     and TAKE_FUNC's init 0x502ccff8's clear), its parameter 0x62a3f2be referenced there alone
+//   ZOOM_EXEC: ZOOM's task (task 0x6e) receives every message with timeout -1 and, after the command, replies
+//     {status 0, token, word 3}, S-MODACK's layout, to word 0's queue only where word 0 is not 0 (D, docs/hle-gaps/4.1.md
+//     4.1.11 has the addresses); the sender: API 0x20030 by its kind 1, 2, 3, 4, 7, 8 (commands 2, 1, 9, 8, 7, 6; kind
+//     0's command 3 is a synchronous send) through 0x503ebe46
+const API_POST = 0x503EBE71, TAKE_SEND = 0x502CE58C;
+export const MODPOST_E143 = [
+  ['TAKE_EXEC', API_POST, [0, 0, 5, 0], 'the take API 0x50417cd9 (control 0x40)', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 17, 0], 'API 0x20014 (0x5040f040), kind 1', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 15, 0], 'API 0x20014 (0x5040f040), kind 2', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 14, 0], 'API 0x20014 (0x5040f040), kind 3', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 16, 0], 'API 0x20014 (0x5040f040), kind 4', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 19, 0], 'API 0x200a0 (0x504148dc)', 'TAKE_MAIN'],
+  ['TAKE_EXEC', API_POST, [0, 0, 20, 0], 'API 0x200eb (0x50418cdb)', 'TAKE_MAIN'],
+  ['TAKE_EXEC', TAKE_SEND, [0, 0, 14, 0], '0x50399cac (API 0x2006b, 0x50411caa)', 'TAKE_MAIN'],
+  ['TAKE_FUNC', API_POST, [0, 0, 5, 0], 'API 0x20071 (0x50411e33)', 'TAKE_FUNC'],
+  ['TAKE_FUNC', API_POST, [0, 0, 37, 0], 'API 0x20139 (0x5041c726)', 'TAKE_FUNC'],
+  ['TAKE_FUNC', API_POST, [0, 0, 54, 0], 'API 0x20014 (0x5040f040), kind 5', 'TAKE_FUNC'],
+  ['TAKE_FUNC', TAKE_SEND, [0, 0, 29, 0x62A3F2BE], '0x503a05fb (API 0x200ca, 0x50416123)', 'TAKE_FUNC'],
+  ...[[1, 2], [2, 1], [3, 9], [4, 8], [7, 7], [8, 6]].map(([kind, c]) => ['ZOOM_EXEC', API_POST, [0, 0, c, 0], `API 0x20030, kind ${kind}`, 'ZOOM']),
+];
+// TAKE's request protocol on this body (fact 'take_requests', src/fw/facts.mjs takeRequests, which has the evidence):
+// E143's, and on E146 and E147 read from their code (OlyQeWr's returns in the API's direct post and TAKE's send, the
+// take API's control-0x40 command, TAKE_FUNC 29's message, the packet's offsets and TAKE_MAIN's event); null on a body
+// where the rule reads none, which has no S-TAKERDY and no S-MODPOST (fact() has no default for a missing fact)
+export const takeRequests = () => (ON_LAB_MODEL ? TAKE_REQUESTS_E143 : valueAt(FACTS[MODEL] ?? {}, 'take_requests') ?? null);
+// S-MODPOST's list on this body: MODPOST_E143 on E143; where the rule reads TAKE's protocol (tr) the two senders it
+// reads, each by the body's own wrapper return and message (the take API's control 0x40 and TAKE_FUNC 29's sender,
+// the two the lab reaches, X on E143); the others of MODPOST_E143 are E143's only, their senders not read elsewhere;
+// none on a body without the fact
+export function modpost_entries(tr = takeRequests(), onLab = ON_LAB_MODEL) {
+  if (onLab) return MODPOST_E143;
+  if (!tr) return [];
+  return [['TAKE_EXEC', tr.api_post, [0, 0, tr.control_post, 0], 'the take API (control 0x40)', 'TAKE_MAIN'],
+    ['TAKE_FUNC', tr.take_send, [0, 0, tr.func29.command, tr.func29.param], 'TAKE_FUNC 29\'s sender (API 0x200ca)', 'TAKE_FUNC']];
+}
+// the entry of the list a direct post matches (q its queue, ra OlyQeWr's return in disassembly notation, words the
+// message's four words, or null for a message of another length; queues: the body's apiQueues(); entries: the body's
+// modpost_entries()), or null
+export function modpost_entry(q, ra, words, queues = apiQueues(), entries = modpost_entries()) {
+  if (!words) return null;
+  return entries.find(([name, via, msg]) => queues[name] === q && via === ra && msg.every((w, k) => (words[k] >>> 0) === (w >>> 0))) ?? null;
+}
+// S-TAKERDY (E143, and E146 and E147 by the rule's reads, takeRequests; control camapp 3; not with --take probe,
+// where TAKE_MAIN answers itself): what TAKE_MAIN sends
+// for the requests the sequence's take capability (CapTak_Take) makes of TAKE_EXEC through the API sender, where it
+// is more than S-MODACK's status (docs/hle-gaps/4.1.md 4.1.12), by the request's command:
+//   0, the packet's kind (its word +8) 0: the take-ready (the take API 0x50417cd9's default branch for a control it
+//     does not list, CapTak_Take's 0x20 at S1; the kinds 1..4, 0x2000 and 0x4000 are its controls 8, 16, 2048, 128,
+//     512 and 1024, D). TAKE_MAIN replies status 0 (RdyFcsRdy1's token 5, 0x50399c4f) to the request's reply queue
+//     and then posts its module event 0x04080032 {u16 0, event, 0} to the queue its packet names (+4, the take API's
+//     queue word 0x600431d0, which TAKE_MAIN keeps at 0x62a4cef4 from 0x503c275c on taking the request; RdyFcsRdy2's
+//     token 13: 0x503c3262 through 0x502ce5e6, unless 0x506e6475 answers non-zero or the word 0x62a4cee0 is 3,
+//     neither read), X: the probe's session, where TAKE_FOCUS reports its result at once (4.1.8, 4.1.10), both queues
+//     6 and the event's 12 bytes the stand-in's. Com_EvSenderManager's case 0x50d77e6a builds the sequence's event
+//     794 (TakeReadyFinish) from it. S-MODACK's reply is followed by that event, to the queue the packet names when
+//     the request is taken; that the camera's take-ready ends without a wait is I (its AF and AE come first)
+//   2, sent synchronously (the kernel's send 0x5002e39d through 0x503ec094), E143 only: the movie recorder's prepare
+//     at REC in the dial's Movie (CapMov_MovieRecorderSLR 0x50bf19f9 -> 0x50bf172c -> api_movie 0x503f1eda, API
+//     0x50017: a 76-byte packet, +4 the take API's queue word 0x600431d0, +8 0 as the take-ready's kind, +16 the
+//     prepare's mode; docs/hle-gaps/4.3.md 4.3.45). TAKE_MAIN's Idle takes 0 and 2 with one body (0x503a1172 and
+//     0x503a1187 both copy the request, 0x50399c1d, and go to RdyStart, 0x50399a89(1); D), and the probe's session
+//     with the send let through to TAKE_MAIN (X) runs the take-ready as for 0: the reply status 0 to the send's own
+//     queue at RdyFcsRdy1's token 5, then the event 0x04080032 to queue 6, on which the recorder's observer posts
+//     CmpMov_NotifyRecReady (344) and Com_EvSenderManager 794. S-MODACK's E_OK is that reply; the event follows it
+//     in the step, as for 0 (that the movie's take-ready ends without a wait is I, as for 0; no AF result is
+//     published for it: the probe's take-ready ran none, X). Not with S-RELSEQ: under camapp 1 REC never sends it
+//   7, the take-ready's stop (control 0): TAKE_MAIN replies status 0, from Idle at once (0x50399c0b) and from the
+//     ready states through RdyAbort and RdyEnd (0x503c3f37, 0x503c4013; D). S-MODACK's reply is that reply; the
+//     take capability's observer builds 793 (StopTakeReadyDone) from it (X)
+//   11, takePicture (api_rec 0x5040ee43): TAKE_MAIN replies when the picture is taken (I). The reply is the
+//     sequence's TakePictureDone (791, X), on which the rec view reads the picture's record: answered status 0 at
+//     once, the rec view controller's 0x50bdb01a divides by that record's zero (0x50bdb830, X). TAKE's capture is
+//     not modelled, so the request is taken off the queue and not answered: the sequence waits in its phase 106
+// kind_at, queue_at: the kind's and the event queue's offsets in the request's packet (word 3 of the message). On
+// E146 and E147 the event and both offsets are the rule's reads, and the rule finds the commands 0 and 7 in TAKE_MAIN's
+// Idle and 7 and 11 in its RdyTrig2Wait as on E143 (docs/hle-gaps/4.1.md 4.1.13)
+export const TAKERDY_E143 = { queue: 'TAKE_EXEC', ready: 0, ready_kind: 0, kind_at: 8, queue_at: 4, event: 0x04080032,
+  take: 11, prepare: ON_LAB_MODEL ? 2 : null };
+// S-TAKECMPL: TAKE's take-complete module event, posted by StlEnd2's deferred function (0x503b41e1..0x503b41ef) to the
+// queue word Standby's command 11 keeps from the packet's +4 (0x503b7901..0x503b790c); 12 bytes {u16 0, event, 0}.
+// E143's; on E146 and E147 the event and the packet's offset are the rule's reads at the places of both sites (fact
+// 'take_complete', src/fw/facts.mjs takeComplete, which has the evidence; docs/hle-gaps/4.1.md 4.1.19); null on a body
+// where the rule reads none
+export const TAKECMPL_E143 = TAKE_COMPLETE_E143;
+export const takeComplete = () => (ON_LAB_MODEL ? TAKECMPL_E143 : valueAt(FACTS[MODEL] ?? {}, 'take_complete') ?? null);
+// S-TAKEFREE (with S-TAKEPIC; docs/hle-gaps/4.1.md 4.1.19; on E146 and E147 the rule's reads, 4.1.21): REC_IMAGE's
+// take-free module event for the application's still record request. The
+// application's API sender asks REC_EXEC_MAIN for command 16 (API 0x200d6) after 791; REC_MAIN's receive copies, for
+// its commands 16 to 27, the parameter block's +8 (15 words from +8 to the packet's +56, 0x50539c50..0x50539c5f) and
+// +86 (to the packet's +220, 0x50539d1a), and the still handler sets HandleTarget (+116) from +56 (0x5053a339); after
+// its image REC_IMAGE publishes 0x040800f0 with d1 HandleTarget and a0 0 through the module event post 0x50025095
+// (0x505421db..0x50542219) where Free is set and +220 is not 0, unless the double-slot test or 0x50551654 says
+// otherwise (0x505421a8..0x505421d9; D). CapRec's observer for the code (registered at 0x50bf4e35, vtable 0x60e7d89c)
+// notifies its subject (+484), on which the record controller's CmpSts_ObserverNotifyTakeFree (its +688, notify
+// 0x50c7571f) builds TakeFree (788, 0x50c810d2, +28 the shot) for the controller (X). queue/command: the request;
+// handle_at, flag_at: the parameter block's HandleTarget and +220 sources. On E146 and E147 the command, both offsets
+// and the event are the rule's reads at the places of the three sites (fact 'take_free', src/fw/facts.mjs takeFree:
+// their packets take HandleTarget at +100 and the flag at +196, the parameter block's offsets are E143's; D,
+// docs/hle-gaps/4.1.md 4.1.21); null on a body where the rule reads none
+export const TAKEFREE_E143 = { queue: 'REC_EXEC_MAIN', ...TAKE_FREE_E143 };
+export const takeFree = () => {
+  const f = ON_LAB_MODEL ? TAKE_FREE_E143 : valueAt(FACTS[MODEL] ?? {}, 'take_free') ?? null;
+  return f ? { queue: TAKEFREE_E143.queue, ...f } : null;
+};
+// S-AFRESULT (docs/hle-gaps/4.1.md 4.1.18; on E146 and E147 the rule's reads, 4.1.21): TAKE_FOCUS's AF result. The function the AF library calls back with its result (0x509ad97d, registered through
+// 0x508c1735 by the AF starts at 0x509b1021 / 0x509b1086) publishes the module event 0x04040024 (in focus) or
+// 0x04040025 (not) with parameter 0 through the system's publish 0x50025088 (0x509ade22 / 0x509ade4c ->
+// 0x509ade53; d1 0 on every path), then calls TAKE_FOCUS's result callback 0x509ad948 (0x509aded9), which hands the
+// take record's result to TAKE_MAIN (token 2, before RdyFcsRdy2's take-ready event 0x04080032). Com_EvSenderManager
+// maps 0x04040024 to CapAFL_Notify_OK (781, case 0x50d77d9b) and 0x04040025 to CapAFL_Notify_NG (780, case
+// 0x50d77de0), each while the word (0x60364d6c) is set; the sequence's READY (102) takes them in its cases
+// 0x50c5e0e4 / 0x50c5e06f and sends END_FOCUS's transaction 1321 itself (0x50c8fa57 / 0x50c8f7c0 -> 0x50cad03e). D.
+// On E146 and E147 the two codes are the rule's reads at the places of both publishes, each a call of the place of
+// E143's publish, followed by a call of the place of TAKE_FOCUS's result callback (fact 'af_result', src/fw/facts.mjs
+// afResult; D: E146 0x509c6e5c / 0x509c6e86 to 0x50025153, E147 0x509cbbcd / 0x509cbbf7 to 0x500250d2); the place of
+// the sequence's READY cases is not read there (X in play: 781 taken, END_FOCUS posted). null on a body where the
+// rule reads none
+const AF_PUBLISH = A(0x50025088);
+export const AFRESULT_E143 = { ...AF_RESULT_E143, publish: AF_PUBLISH };
+export const afResult = () => {
+  const f = ON_LAB_MODEL ? AF_RESULT_E143 : valueAt(FACTS[MODEL] ?? {}, 'af_result') ?? null;
+  return f ? { ok: f.ok, ng: f.ng, publish: AF_PUBLISH } : null;
+};
+// what S-TAKERDY does with a request the API sender posts to queue q (command: the message's word 2; kind: the
+// packet's word at kind_at): 'ready' (the reply, then the event), 'take' (taken, no reply), 'other-kind' (command 0
+// of another kind: S-MODACK's status alone, logged) or null (not S-TAKERDY's: S-MODACK's status); null on a body
+// without the rule's reads (tr: takeRequests())
+export function take_ready_rule(q, command, kind, queues = apiQueues(), tr = takeRequests()) {
+  const T = TAKERDY_E143;
+  if (!tr || queues[T.queue] !== q) return null;
+  if (command === T.ready) return (kind >>> 0) === T.ready_kind ? 'ready' : 'other-kind';
+  return command === T.take ? 'take' : null;
+}
+const TRA_EXEC_CALLS = A(0x50AF7CB9), TRA_EXEC_CALL = A(0x50AF7CBE);
+// camapp 3, the transaction path native (docs/hle-gaps/4.1.md 4.1.5): S-TRAACK hands every transaction to the exec, whose
+// remote path sends through the receiver substance's vt[41] (0x50af8487) and, for the RSB requests (the mode change
+// that brings 420), the remote-call method 0x50ac734c: both entries S-RPC answered (menu.mjs RPC_ENTRIES), so the
+// components were never asked; they run natively there. TRAACK_KEPT: the transactions S-TRAACK still answers 0 at
+// the exec in that mode (none: the menu's stop is not one transaction, 4.1.5). TRA_NATIVE_LOG: tra_native's length
+const TRAACK_KEPT = new Set(), TRA_NATIVE_LOG = 400;
+// The VSC histogram under camapp 3 (docs/hle-gaps/4.2.md 4.2.1, docs/om1-vsc-spec.md section 13): DISPLAY cmd 13 / 14
+// start the VSC's histogram on the TFT channel (0x501e14a4: INTEN1 |= 0x100, HIST1 = 1, X); the VSC model ends the run
+// (A-VSCHIST-1, src/dev/vsc.mjs) and the ISR's bit-8 branch (0x501dec7f..e4) posts the done callback 0x501d71e1 to
+// task 16 (0x50053505), which clears the run word 0x62a3eaf8, posts DISPLAY cmd 16 {0, 0, 16, &slot} from
+// HIST_DONE_SEND while the word 0x62a3eabe is set, and sets the flag whose id is at 0x6004303a (D). Cmd 16 reads the
+// bins (0x501d70e6) and starts the next run (0x501d6bec), a run every 50 ms of lab time (X). S-DISPQ runs that cmd 16
+// as it runs the display manager's requests (dispq_accept, play.mjs).
+// S-HISTEND: DISPLAY cmd 15 (0x501d709f) clears 0x62a3eabe and, while a run is on (0x62a3eaf8 = 1), clears the flag
+// and waits for it 50 ms (OlyEvWt at 0x501d70d1, returning to HIST_WAIT_RETURN; the flag's only waiter, D: its id word
+// is read at 0x501d70b2, 0x501d70c5 and by the done callback only). The menu sends it inside a display run, where lab
+// time stands still: the lab clock runs to the run's end, a frame at a time on the channel where the run is (at most
+// two frames, A-VSCHIST-1), and the wait then runs natively: S-IRQFIRST takes the VSC's IRQ, the wait blocks, task 16
+// runs the done callback, which sets the flag, and the wait returns E_OK (X). Where the run has already ended, its
+// interrupt still to be taken or the done callback itself queued on task 16's ring (DEFER_SLOTS calls of
+// DEFER_SLOT_BYTES from DEFER_RING, the function first; pending from the read index DEFER_READ to the write index
+// DEFER_WRITE: the poster 0x50053505 and the drain 0x50053157, D; docs/om1-kernel-spec.md 9.6), the wait runs
+// natively at once; with neither the lab refuses it (another deferred call on the ring sets no flag). Before the unit
+// was modelled S-HISTWAIT ran the wait to its 50 ms timeout (E_TMOUT)
+const HIST_WAIT_RETURN = A(0x501D70D8), OLY_EV_WAIT = A(0x5002BDD8), HIST_DONE_SEND = A(0x501D722E);
+const HIST_DONE_CALLBACK = A(0x501D71E1), HIST_END_FRAMES = 2;
+const DEFER_WRITE = A(0xA32C3E10), DEFER_READ = A(0xA32C3E12), DEFER_RING = A(0xA32C3E14);
+const DEFER_SLOTS = 32, DEFER_SLOT_BYTES = 12;
+const VSC_INTEN1 = 0x00C, VSC_INTST1 = 0x010, HIST_END_BIT = 0x100;
+// The imgpro unit at 0x9c600000 under camapp 3 (docs/hle-gaps/4.3.md 4.3.1, docs/om1-imgpro-spec.md; the model
+// src/dev/imgpro.mjs, S-IMGPRO). H-IMGPROINIT: the image library's init 0x5046d7ab, which USTART2's stage calls
+// (0x501e91d8) and the lab does not run, in part: its IRQ attach 0x5048c3a0 (the library's 14 IRQs, each attached on
+// CPUs 0..3 and disabled there; IRQ 300 with the unit's handler 0x5048bfe3 at level 4, which the go 0x5050a8ba enables
+// on the calling core), its id bitmap's clear 0x5048ba3a and, of the units' init 0x50481211, only its call of the
+// unit's own init 0x5050a6b2 (0x50481322); the rest of 0x50481211 (the units at 0x9c200000 and the others, which the
+// lab does not model) and 0x5048d57f do not run. Without the attach the go's enable writes level 0 and the end is never
+// taken: the request's wait runs out (1000 ms, 0x5049362a) and the kind's end runs anyway (X).
+// S-STAGE9: the menu's image player (CapImg_ImagePlayer 0x50bad41b -> api_play 0x504067b9 -> the play buffer's
+// 0x50a6c59b, command 0x300) waits for the image's stage 9 (0x50024de8(9), 2 ms sleeps until bit 8 of the stages' ready
+// word is set; X: the OXF main thread slept there for good), which the boot's per-segment step 0x50024eda sets after
+// the segment's read; module 9 has no static constructors (0x501e6102: count 0, D) and the lab's image holds every
+// stage's code (as for S-BOOTSTAGE's stages 1 to 7), so the bit is set at the start; on the camera the step is
+// posted only after stage 8's bit, which the lab leaves clear (docs/hle-gaps/4.6.md 4.6.4)
+const IMGPRO_IRQ_ATTACH = A(0x5048C3A0), IMGPRO_IDS_CLEAR = A(0x5048BA3A), IMGPRO_UNIT_INIT = A(0x5050A6B2);
+const STAGE_PLAY = 9;
+// S-TRAACK: the request's vtable slot the exec deletes a consumed request through (docs/hle-gaps/4.1.md 4.1.2, D)
+const REQUEST_DELETE_SLOT = 1;
+// S-OUTDEV (E143 with the HDMI port, docs/hle-gaps/4.9.md 4.9): the application's change of output device, TRA 588
+// (OlyHfwOpeCamCom 0x50abcf49 builds it at 0x50abf14d: +32 the device, +36 the second device, +40 0); the active
+// state's component takes it (CmpCst_Function 0x50ce992d..0x50ce9a0a, CmpSqp_SequencePartsBase 0x50c8fd69) and sends
+// the IO-device capability event 224 (constructor 0x50bf2f4e: +28, +32, +36 the request's three words), which
+// CapIod_IODevice (the singleton 0x50be92ca) takes in its state 6 (0x50beace2 -> 0x50beab11) and opens the device;
+// its dispatchEvent is the reactive's vtable slot 33 (0x50bea64b)
+const TRA_OUTPUT_DEVICE = 588, OUTPUT_HDMI = 8, IOD_INSTANCE = A(0x50BE92CA), IOD_EVENT_NEW = A(0x50BF2F4E);
+const IOD_EVENT_BYTES = 40, IOD_STATE_READY = 6, RX_DISPATCH_SLOT = 33;
+// the lab time S-OUTDEV's dispatch may run at its idle points (above the display's 1 s guard between two device changes)
+const OUTDEV_MS = 2000;
+// the property setter CapIod writes the output-device property through (0x50ab4f75 -> 0x503c4b2f, d0 id, d1 value)
+const OUTDEV_PROP_SET = A(0x503C4B2F);
+// S-OUTDEV's rule (docs/hle-gaps/4.9.md 4.9.2): it runs on a body where the three HLS addresses it calls are placed
+// and the HDMI open it leads to gets AUD_EXEC's reply: AUD_MAIN's with the audio hardware (H-AUDSTART), else
+// S-HDMIAUD's, where the port places the driver's exchange (E143 with --audio auto; E146, E147). Until 2026-11-23 it
+// was gated to E143
+const OUTDEV_SITES = [IOD_INSTANCE, IOD_EVENT_NEW, OUTDEV_PROP_SET];
+// S-HDMIAUD (docs/hle-gaps/4.9.md 4.9.2; D unless tagged): the HDMI driver's two AUD_EXEC requests, function 36
+// (0x501d67b4, the open's, called at 0x501d5cba) and function 37 (0x501d683d, called at 0x501d5f2d), each a 16-byte
+// message [reply queue (0x60043308), function, 1, the 52-byte block whose byte 0 is the function] posted with
+// OlyQeWr (the calls at 0x501d682b / 0x501d68b4, returning to 0x501d6832 / 0x501d68bb), and the reply's read
+// (0x501d68c6: OlyQeRd of 12 bytes from the reply queue, the call at 0x501d68f9; the reply is good when its u16 +0 is
+// 0 and its word +4 is 36 or 37, 0x501d6905..0x501d691d). AUD_MAIN's own reply to the open's function 36 is [0, 36,
+// the block] and the read returns 0 (X, E143 with --audio auto: the 12 bytes the read returned), S-MODACK's form
+const HDMI_AUD_POSTS = new Map([[A(0x501D6832), 36], [A(0x501D68BB), 37]]), HDMI_AUD_READ = A(0x501D68F9);
+const HDMI_AUD_MESSAGE = 16, HDMI_AUD_REPLY = 12;
+// A-HDMICAL (docs/hle-gaps/4.9.md 4.9.2): the factory calibration word, data object kind 0x874 (2164) of the store F
+// (X: E143's image list at 0x600bcbe0, between F's layout 0x600bcac4 and E's 0x600bef28, holds it with the template
+// 0xfffffffe, as E146's does; the settings spec 2), which the HDMI connect check's predicate reads on E146 and E147
+// (src/fw/facts.mjs hdmiCalib)
+const CALIB_KIND = 0x874, CALIB_UNSET = 0xFFFFFFFE, CALIB_ANSWER = 0, SETTINGS_READ = A(0x500417DA);
+const SHOOT_POST = A(0x50AF4451), SHOOT_REACTIVE_VT = A(0x60DFF400);
+const HEAP = A(0x62424700), HEAP_END = A(0x6268D380);
+// the callbacks' ids, by name in the build's CBS name table (src/fw/facts.mjs cbsIds): a build may number one
+// otherwise (E142's END_SHOOTING_PICTURE is 369, E143's 211)
+export const CBS = fact('cbs', CBS_E143);
+// S-RECVIEW on S-TAKEPIC's native route (docs/hle-gaps/4.1.md 4.1.19): the sequence's own REQUEST_DISPLAY_RECVIEW,
+// id 294 in the CBS name table's row {name, id} (E143's at 0x61318690; E146's and E147's rows, read by hand, in the
+// section; D), which it posts at the release (phase 109 -> 110), then END_RECVIEW (X on E143, E146 and E147); null
+// on a body where the row was not read
+export const CBS_REQUEST_DISPLAY_RECVIEW = { E143: 294, E146: 294, E147: 294 }[MODEL] ?? null;
+// S-RELSEQ under control camapp 3 (docs/hle-gaps/4.1.md 4.1.12, docs/hle-gaps/4.3.md 4.3.8; D, X): when the native
+// shooting sequence runs (through image on, phase 101 -> 102 -> 103 -> 106), the firmware's own shooting reactive
+// posts START_SHOOTING_PICTURE (at S1 READY entry), START_FOCUS (at S1 READY entry when half-press AF is on),
+// END_SHOOTING_PICTURE (at STANDBY entry from END_WAIT) and START_EXPOSE (at S2 TAKE_PICTURE entry) through
+// SHOOT_POST. Observing native SHOOT_POST calls under camapp 3 lets S-RELSEQ skip duplicates of callbacks the native
+// sequence already posted, while keeping its fallback whenever the sequence did not run (before the through image
+// starts, or S2 with S-TAKERDY off).
+export function relseq_skip_native(native_step, native_shot_started, name, cbs = CBS) {
+  if (name === 'START_SHOOTING_PICTURE') return native_shot_started || native_step.has(cbs.START_SHOOTING_PICTURE);
+  if (name === 'START_FOCUS') return native_step.has(cbs.START_FOCUS);
+  if (name === 'START_EXPOSE') return native_step.has(cbs.START_EXPOSE);
+  return false;
+}
+// S-RELSEQ's shooting phase during a movie: the phases the shooting component's sequence enters (CmpSqp_SequencePartsBase,
+// setter 0x50cc6121: 113 at 0x50c87a17 (MOV_READY, I), 114 MOV_READY_FINISH, 115 MOV_RECORDING, 117 MOV_END), which the
+// phase query 0x50ab57e9 answers in place of 100 (no sequence controller in camapp 1). getMovieState is 1 at 113..115.
+const PHASE_QUERY = A(0x50AB57E9);
+// S-SEQSTANDBY (E143; docs/hle-gaps/4.3.md 4.3.8; D unless tagged). OlyHfwOpeShoot's gate 0x50ab5f6f answers 1 where the
+// phase query answers 101, the sequence parts' STANDBY (X: control camapp 3's answer at the shooting screen and with
+// the menu, the Super Control Panel or playback open; 102 from S1's READY on). The gate has three callers: the two
+// forms of Shooting::setFocusModeChange (API 0x20183: 0x50b53072 -> 0x50adfbc3 and 0x50b53009 -> 0x50adfb2a), which
+// write MODE_AF_CHANGE (535) only behind it and return 0xf0000058 otherwise, and
+// OlyHfwLowApiWrap::getShutterSpeedLimit (at 0x50ac4792, reached with MODE_CAMERA 6 only: the dial's M and B, X). With
+// no sequence controller ((0x6035f024) 0: control camapp 1, where the HLS components do not run) the query answers
+// 100: the start's setFocusModeChange and every later one of the Fn lever's were refused (X). The stand-in answers
+// the gate's own call of the query (the return address 0x50ab5f74, no other of the query's callers) with 101 while
+// that word is 0 and S-RELSEQ's release sequence is at rest (standby(): no shutter stage held, no callback of a
+// release pending, no recording), under control camapp 1 alone: under control camapp 2 the word is 0 at the start
+// too (X: answered there, the start took one more focus-mode request to TAKE, test_take.mjs), and the components'
+// query stays the firmware's. That the camera's sequence stands by through a rec view's end is not measured (the
+// lab's own shot under control camapp 3 does not end): until S-RELSEQ's last callback of a release the gate keeps
+// its refusal
+const STANDBY_GATE_RETURN = A(0x50AB5F74), SEQ_CONTROLLER = A(0x6035F024), PHASE_STANDBY = 101;
+// HALF_AF: whether S1 runs an AF (E143; docs/hle-gaps/4.3.md 4.3.8; D unless tagged). The sequence parts send
+// evTraResShtStartFocus (TRA 1323, the reactive's START_FOCUS) from READY's entry (0x50c88324 -> 0x50cad835) only
+// where 0x50ca8b44 answers 1, whose last test 0x50ccef3c reads the property MODE_FOCUS (25, through 0x503ee3bf: 0
+// S-AF, 1 MF, 2 C-AF; X: the store's 0 reads 0 and its 2, the shooting screen's MF, reads 1). 0 asks
+// MODE_HALF_RELEASE_AF_SAF (1933) for 1, or, with the store's MODE_FOCUS at 11 or 12 (0x50bcacce; which modes they
+// are is not read), MODE_START_STAR_AF (2092) for 0; 2 asks MODE_HALF_RELEASE_AF_CAF (1934) for 1; any other value, MF
+// among them, answers 0. Without it the sequence builds neither 1323 nor END_FOCUS's 1321 and READY ends at once (X:
+// control camapp 3 with --take probe at SW_2, phase 103 and the take status's READY and READY_FINISH bits in S1's
+// step, isFocus 0; at SW_1 it builds 1323 and waits in phase 102). 0x50ca8b44's tests before it (0x504106f8, a state
+// test and the take capability's 0x50bc71cc, objects control camapp 1 does not have) are taken as passing (I). The
+// ids (the property, the store's MODE_FOCUS and its star values, the three settings) are E143's on E143 and the rule's
+// reads elsewhere (fact 'half_af', src/fw/facts.mjs halfAf: the two tests' forms at their places, docs/hle-gaps/4.1.md
+// 4.1.24; D: E146's are E143's, E147's settings are 1961, 1962 and 2120, the same names); a body without them (no
+// rule reads it) posts its focus callbacks at every S1, as before
+const FOCUS_SAF = 0, FOCUS_CAF = 2;
+export const halfAfIds = () => (ON_LAB_MODEL ? HALF_AF_E143 : valueAt(FACTS[MODEL] ?? {}, 'half_af') ?? null);
+// S-RELSEQ's release sequences run only while the application's shooting service runs: OlyHfwOpeShoot's
+// startShootingService (its start, 0x50ae1124) and endShootingService (0x50ad7e8a; playback ends it), each at the load
+// of its opening trace (bin/port.mjs places both by src/fw/facts.mjs shootingService).
+const SHOOTING_START = A(0x50AE1124), SHOOTING_END = A(0x50AD7E8A);
+const MOVIE_PHASE = { START_READY_MOVIE: 113, END_READY_MOVIE: 114, START_SHOOTING_MOVIE: 115, START_RECORDING_MOVIE: 115,
+  STOP_SHOOTING_MOVIE: 117, END_RECORDING_MOVIE: null };
+const RECVIEW_NS = 500e6, DEFAULT_SHUTTER_S = 1 / 125;
+// S-CARD's mount state words; the port places the first by the rule (src/fw/facts.mjs mountState: the mount state
+// setter's medium 4 store, docs/model-survey.md finding 155)
+const CARD_STATE = [A(0x60360BFC), A(0x60360C08)], CARD_MOUNTED = 8, SHOTS_QUERY = A(0x50419164), MOVIE_TIME_QUERY = A(0x5042DA58);
+// S-CARD's media status: the HLS media layer's status word of the first slot's card (SD 0x60360bec, SD2 0x60360be4,
+// IN 0x60360bdc; its setter 0x50aca703 names the values in its trace: 0 NO_MOUNT, 0x1000 COVER_OPEN, 0x1001
+// NOT_PRESENT, 0x2000 UNFORMAT, 0x2001 ERROR, 0x3000 PROTECT, 0x3001 DATA_PROTECT, 0xf000 OK, D), which the media
+// manager sets OK after a mount (0x50bb816e..0x50bb8183) and the lab, which does not run it, left at the image's 0,
+// NO_MOUNT, beside the mount state 8. The restriction table reads it (0x50b80ba1 -> 0x50aca556): canExecute of the
+// erase mode (3238) wants OK, PROTECT or DATA_PROTECT (its condition 122, 0x50b7e96b, list 3 of 0x60e4eafc), so
+// E143's Delete opened no dialog (docs/model-survey.md finding 138). The port places the word by the rule
+// (src/fw/facts.mjs mediaStatus: the setter's medium 4)
+const CARD_STATUS = A(0x60360BEC), CARD_STATUS_OK = 0xF000;
+// The second slot's media status word lies 8 bytes below the first's (D on E143 and E130; src/fw/facts.mjs mediaStatus,
+// docs/hle-gaps/4.8.md 4.8.3)
+export const CARD_STATUS_SLOT2_OFFSET = -8;
+export function cardStatusAddr(base, slot = 0) {
+  if (slot === 0) return base;
+  if (slot === 1) return (base + CARD_STATUS_SLOT2_OFFSET) >>> 0;
+  throw new AssertionError(`cardStatusAddr: unexpected slot ${slot}`);
+}
+export function slotMediaStatus(present, mounted) {
+  if (!present) return MEDIA_NOT_PRESENT;
+  return mounted ? MEDIA_OK : MEDIA_NO_MOUNT;
+}
+export const CARD_SHOTS = 999, CARD_MOVIE_S = 3600;
+// S-CARD's slot: the card driver's detect state of drive 0 (the first slot) is 2, inserted (src/fw/facts.mjs
+// cardDetect: the file layer's drive status reports the card present for 2 and 3, the driver's insertion handler
+// writes 2 where it finds 1)
+const CARD_DETECT = fact('card.detect', CARD_DETECT_E143), CARD_INSERTED = 2;
+// S-CARD's mount test: the drive status's mount bit, and the error bit set where it is clear (the DCF remain count's
+// error test is the mask 63; which of its bits means what is not read)
+const DRIVE_MOUNTED = 0x1000, DRIVE_ERROR = 0x1;
+// S-CARD's images: the media API's image count (0x503feea4: slot, type; the application's getImageCount 0x503d2230 sums
+// it over the types 1, 2, 3, 5, 9, 8, 14). Which kind of file each type counts is ? : the card's images are type 1.
+const IMAGE_COUNT = A(0x503FEEA4), IMAGE_TYPE = 1, CARD_FOLDER = 100;
+const DCF_COUNTS = fact('dcf.counts', DCF_COUNTS_E143);   // the first slot's counts
+const DCF_COUNTS_SLOT = 52;                              // the table's bytes a slot (the getter's row, 0x502d1799, D)
+// S-PLAYSEQ: the play module's side of the HLS play requests. An asynchronous one (OlyHfwOpePlyComAsyncRsb::execute
+// 0x50ad26fb: the request at +236 holds the id, the notify function 0x50ad2bc2 and the RSB) is finished by the module
+// calling the notify with (a0 result word, a1 RSB, d0 the request's id, d1 2), which calls the RSB's callback (+228,
+// this at +224): PlyCom's (0x50aceb5f) posts CBC_PLAY_COMMON / CBS_END for id 0 (startPlayService), the single-frame
+// one's (0x50b7118d) CBC_PLAY_SINGLE_FRAME / CBS_FINISH_DRAW for id 8 (startSingleFrame); the GUI's callback handlers
+// turn them into EVT_GUI_END_PLAY_SINGLE_READY (0x5123bd97) and EVT_GUI_END_PLAY_SINGLE_DISPLAY (0x5123bdd2). A
+// synchronous request's id is set at 0x50ad4166 (OlyHfwOpePlyComSyncRsb): 1 is endPlayService (0x50acf764).
+const RSB_EXECUTE = A(0x50AD26FB), RSB_REQUEST = 236, SYNC_REQUEST = A(0x50AD4166), NOTIFY_DONE = 2;
+const PLAY_START = 0, PLAY_SINGLE_FRAME = 8, PLAY_MOVE = 9, SYNC_PLAY_END = 1, SYNC_GET_NUMBER = 5, SYNC_CAN_MOVE = 344;
+const SYNC_RESPONSE = A(0x60360C88), SYNC_RESPONSE_GET = A(0x50AD46B4), RSB_RESULT = A(0x60360C64);
+const MOVE_LEFT = 3, MOVE_RIGHT = 4, MOVE_RESULT = 1;
+// The single move's state (u16; set to 1 by moveCurrent through the hook 0x50ce4c65 registered at 0x50ce46f6; the next
+// move is refused while it is not 0): the play single component's start_single_move_current sets it to 0 when the move completes
+// (0x50c299f6).
+const MOVE_STATE = A(0x60362A7C);
+// S-PLAYCOMP: OlyHfwOpePlyCom's calls into the current play component (Cmp_PlayComponentBase, found through the camera
+// base's mode, 0x50d7570b), which the HLS components create when they run; without them the lookup reads a null
+// pointer. The wrappers, by the component method each calls (names from the methods' logs).
+const PLAY_COMPONENT = {
+  cancel_transfer_image: A(0x50ACF156), get_img_type: A(0x50ACF174), isRecording: A(0x50ACF18E), getNumber: A(0x50ACF1A8),
+  isProtect: A(0x50ACF1E0), getStillInfo: A(0x50ACF1FA), getEnlargeInfo: A(0x50ACF217), getActualMagnification: A(0x50ACF233),
+  getSelectPicNumber: A(0x50ACF251), isMovementAllowed: A(0x50ACF2AF), isMovementAllowedForShare: A(0x50ACF2CB),
+  getPlaySoundFormat: A(0x50ACF2E7), 'method 0x50c11859': A(0x50ACF303), getSelectPicNumberSpecifyMedia: A(0x50ACF31F),
+  updateMaxPicNo: A(0x50ACF33C), 'method 0x50c176f3': A(0x50ACF356) };
+// S-PLAYCOMP hooks every wrapper the build has (fact 'play.wrappers', src/fw/facts.mjs componentWrappers; E143's are
+// the sixteen above, D): by its name where the port placed one of E143's there (bin/port.mjs, by the method each
+// calls), else by its address. A name the port left unplaced is a wrapper the build lacks, so no wrapper is left to
+// read the null pointer.
+// getStillInfo's struct (offsets from the fields OlyHfwOpePlyCom's dump at 0x50acd02d prints, found by filling it with a
+// pattern): the date at 8 (u16 year, then month, day, hour, minute and second bytes, D: the converter 0x50acc981), the
+// picture size u16 x 2 at 16, rationals (u32 numerator, denominator) for the exposure time at 48, the f-number at 56
+// and the bias at 72 (I: EXIF's); the focal length (in tenths of a mm, X) and the ISO where the build's converter
+// reads them (fact play.still, src/fw/facts.mjs stillFields: E143's u32 +148 and u32 +100, the E118 family's u32
+// +136 and u16 +90). The component's struct (S-PLAYCOMP) and the play module's answer (S-PLAYSEQ) go to the same
+// converter (D), so both are written alike (still_record).
+const STILL = { date: 8, size: 16, exp_time: 48, f_number: 56, exp_bias: 72 };
+// S-PLAYSEQ's synchronous getStillInfo and getHistogram (PlyCom's request ids, from its name table: 0
+// startPlayService, 1 endPlayService, 2 getImageType, 3 getStillInfo, ..., 5 getNumber; E143's getStillInfo sends 3
+// with its mode word at 3, its getHistogram 7, the E118 family's always, D: docs/model-survey.md finding 57).
+// getHistogram reads the response's flag byte at +4 and the bins (u32 each, up to 128 copied) from +8, and for the RGB
+// display three more pairs at +1032 / +1036, +2060 / +2064, +3088 / +3092 (E143 0x50acdeb0..0x50acdf8e, D; the E118
+// family's the same, finding 57)
+const SYNC_STILL_INFO = 3, SYNC_HISTOGRAM = 7;
+// The image type (docs/model-survey.md finding 108): the E118 family's PlyCom::getImageType sends sync request 2 and
+// reads the response's u16 +0 (E122 0x506aac05, its read 0x506aac2f, D); E143's component's get_img_type maps the
+// media API's file type of the picture through its table (0x50c465c5, table 0x50e73228: the file type 1 to the image
+// type 1, D), and the lab's pictures are the DCF database's file type 1 (IMAGE_TYPE, X). The GUI's wizard reads the
+// type for the kind of its OK menu (E143 0x510dbb29, table 0x51311894: 1 to the kind 8, or 13; the same table on E122,
+// E118, E120 and E130, D): with 0 (S-PLAYCOMP's answer before 2026-11-10; S-PLAYSEQ left the request unanswered and
+// the response's +0 at 0) no kind was set, no screen made, and PLAY from the wizard called a null screen (X).
+const SYNC_IMAGE_TYPE = 2, IMAGE_TYPE_STILL = 1;
+// The family's PlyCom requests that read the response's +0 (X: asked at PLAY and OK), each answered 0 as S-PLAYCOMP
+// answers its component's: 303 (u32; isProtect by the order of PlayCommon's name table, I), isRecording 304 (u32, its
+// trace at 0x6096dfe5), getSelectPicNumber 306 (u16, its trace at 0x6096df0c) and getShortMovieAlbumNo 501 (u16, its
+// trace at 0x6096df6d; E122's addresses, D). Unanswered, each read what the last answer left at +0: 0 while no answer
+// wrote it, the type 1 once getImageType's did (X: a protect key, a sound mark and an album mark drawn, OK's wizard not
+// opened; docs/model-survey.md finding 109). Since finding 155 isProtect answers the attribute of the picture shown,
+// bit 0, as S-PLAYCOMP's does (0 for a picture the lab takes; X on E122: with the DCF edit's lock the family's Delete
+// opens no erase dialog, as E143's)
+const SYNC_IS_PROTECT = 303;
+const SYNC_ZERO = new Map([[SYNC_IS_PROTECT, 'isProtect'], [304, 'isRecording'], [306, 'getSelectPicNumber'],
+  [501, 'getShortMovieAlbumNo']]);
+// The play requests that erase (docs/model-survey.md findings 110 and 137 to 142, D unless tagged):
+// PlaySingleFrame::eraseCurrent 21 (E143 0x50b6fa6d; E122 0x50733116, E118 0x50742bc3, E120 0x506ef09d, E130
+// 0x50793ad0, E144 0x508ef872, E146 0x50b7c852), the request the single-frame callback finishes as CBS_ERASE_ALL, 23
+// (0x50b712d7; its sender not found, ?), PlyCom::erase 301 (E143 0x50acdc69), PlaySelect::eraseCurrent 510 (E143
+// 0x50b6f254), the light box's eraseCurrent 395 and erase 396, and the index playback's eraseAlbum 497 (on the nine
+// bodies whose eraseAlbum sends one; E143's fails without a request); each id the same on the 19 bodies and sent from
+// that one site (finding 110). The synchronous PlayRecord::erase (265, OlyHfwOpePlyRec::erase; the picture's sound
+// record, I) is refused at its request. eraseCurrent (21) is performed natively where the rule reads the build's
+// calls (H-OBJDEL, play_erase); the others, whose component paths are not read, are refused
+const PLAY_ERASE_CURRENT = 21;
+const ERASE_REQUESTS = new Map([[PLAY_ERASE_CURRENT, 'PlaySingleFrame::eraseCurrent'],
+  [23, 'the single frame\'s erase all (CBS_ERASE_ALL)'], [301, 'PlyCom::erase'], [510, 'PlaySelect::eraseCurrent'],
+  [395, 'PlayLightBox::eraseCurrent'], [396, 'PlayLightBox::erase'], [497, 'the index playback\'s eraseAlbum']]);
+const SYNC_ERASE = new Map([[265, 'PlayRecord::erase']]);
+// H-OBJDEL: what the play component does for eraseCurrent, read on E143 (finding 137): the single component's
+// erase_current_start_enter (0x50c2c35f) answers a protected picture 0xf000003a without erasing (its test
+// 0x50c3a742: the media API's attribute of the picture, 0x503fdcb1(drive, index), the fnode's byte +89, bit 0), else
+// app_play_idle_erase (0x50c328a2) runs the select execute's delete step (0x50c3492b), which calls the picture file
+// API's object delete 0x503fd974(d0 drive, d1 the picture's index, a0 the part: 0 the whole object for a JPEG; a RAW
+// + JPEG object's part by the setting 139). The API posts FILECLBK the DCF edit's object delete (code 0x21,
+// DCFED_OBJ_DEL: the block's +2 drive, +4 the fnode of the index, +12 0) with the API's reply queue, and FILECLBK
+// runs it natively (0x508727c4 -> 0x50872887: the file's directory entry and clusters through dosfile's
+// FILE_DELETE_FILE, the folder where it is left empty, then the DCF database's delete mount). After the reply the
+// component reads the counts again and keeps its index, or takes the count where the index is past it (0x50bc09e6).
+// fact 'erase' (src/fw/facts.mjs pictureErase): the two API entries per body, null where the rule reads none
+const ERASE_DRIVE = 0, ATTR_PROTECT = 1, ERASE_PROTECTED = 0xF000003A;
+const eraseFacts = () => fact('erase', ERASE_E143) ?? null;
+// The play requests that save a file an edit made (finding 141, D: each id by its sender's trace on E143, the same
+// on the 19 bodies; OlyHfwOpeEdtMov::save's 533 and 535 on E134, E125, E130, E145, E133, E129 and E132 alone, E125
+// 0x50823ab5 and 0x50823ac2): the lab runs no edit, so one finished as every request is would report a file that was
+// not written: refused
+const EDIT_SAVE = new Map([[120, 'EditResize::save'], [131, 'EditTrimming::save'], [142, 'EditColor::save'],
+  [164, 'EditRedEyeAdjust::save'], [173, 'EditShadowAdjust::save'], [186, 'EditBeautyAdjust::save'],
+  [281, 'EditAspect::save'], [284, 'EditRaw::save'], [331, 'EditImageOverlay::save'],
+  [404, 'EditRaw::saveCurrentModeEdit'], [408, 'EditRaw::saveCustomEdit'], [456, 'EditRaw::saveArtBktEdit'],
+  [477, 'PlyMov::saveEditMovie'], [533, 'EditMovie::save (its kind 1)'], [535, 'EditMovie::save (its kind 2)']]);
+// What S-PLAYSEQ does with an asynchronous play request, by its id: 'erase' (eraseCurrent where the rule reads the
+// build's calls and the DCF database holds the pictures: H-OBJDEL), a refusal's text (an erase the lab does not
+// perform, an edit's save), or null (finished as the play module would finish it). unnative: why play_erase cannot
+// run on this body (CamApp erase_unnative), null where it can
+export function playRequestKind(id, unnative) {
+  if (id === PLAY_ERASE_CURRENT && unnative === null) return { erase: true };
+  if (ERASE_REQUESTS.has(id)) {
+    const why = id !== PLAY_ERASE_CURRENT ? 'its component path is not read (only eraseCurrent\'s is, docs/model-survey.md finding 137)' : unnative;
+    return { refuse: `play request ${id} (${ERASE_REQUESTS.get(id)}) erases from the card; ${why}, and finishing it would keep the file` };
+  }
+  if (EDIT_SAVE.has(id)) return { refuse: `play request ${id} (${EDIT_SAVE.get(id)}) saves an edit's file; the lab runs no edit, and finishing it would report a file that was not written (docs/model-survey.md finding 141)` };
+  return null;
+}
+const HISTOGRAM = { flags: [4, 1032, 2060, 3088], bins: [8, 1036, 2064, 3092], bin_bytes: 1024 };
+// S-CARD: the camera's clock read (CLOCK_READ: E143's 0x5005a59e, behind the wrapper 0x5012b7cd its 61 callers call)
+// fills a0's record {u16 year, month, day, hour, minute, second, hundredths, u16 status at +8} (D): where the SCPU
+// window's clock signature (0x5004e384, bits 7..2 of word 0) is 42, the window's clock words (seconds since 1970 and
+// the subsecond count) converted by 0x5012bf86 and checked by 0x5012b9ab, else, or where that is no date, the build's
+// default with the status 10501 (0x5012b91f: E143's 2022-01-01 00:00:00, D). The port's place is the read on every
+// body: on the E118 family the RTC driver's get that api_sctime_GET_REAL_TIME calls (E122 0x50068dbc, behind
+// 0x502ee369 -> 0x5016892e, D); X: each of the 19 answers its build's default with the status 10501 in a hermetic
+// session, whose window clock counts from 1970 (01-01 of E118 and E120 2015, E122 and E125 2016, E129, E130 and E132
+// 2017, E133 2018, E134 and E137 2019, E139 and E140 2020, E142 2021, E143 and E144 2022, E145 2023, E146 2024, E147
+// and E148 2025)
+const CLOCK_READ = A(0x5005A59E), CLOCK_RECORD = 10, CLOCK_STATUS = 8;
+// S-LENS applies on a build with a lens mount, whose driver keeps the mounted lens's record (fact lens.mount,
+// src/fw/facts.mjs lensMount); a body with a built-in lens (E145, E129, E132) has no such record to mount one through
+export const LENS_MOUNT = fact('lens.mount', true);
+// a body with a built-in lens: the focal length getter its EXIF set stores FocalLength from, in hundredths of a mm,
+// and on the TG-5 the zoom number byte it reads with its variable init's first value (fact lens.focal,
+// src/fw/facts.mjs builtinFocal; S-ZOOMNO); null with a lens mount
+export const LENS_FOCAL = fact('lens.focal', null);
+const LENS_ATTACHED = A(0xA32D4B9A), LENS_VALID = A(0xA32D4B98), LENS_RECORD = A(0xA32CAA8C), LENS_READY = A(0xA32D4B94);
+// S-LENS: the driver's static record and its current copies (0x502ac60b), commits and derived values; a build whose
+// driver init points the record at a static buffer of its own has that buffer read (src/fw/facts.mjs lensStatic), the
+// others keep E143's
+const lensStatic = () => fact('lens_record.static', null) ?? A(0xA3193780);
+const LENS_STATE = A(0xA32CA5F4), LENS_CHARACTER = A(0xA32CAA38), LENS_ZOOM_ENTRY = A(0xA32CAA7C);
+const LENS_COMMIT_STATE = A(0x502AC838), LENS_COMMIT_CHARACTER = A(0x502ACB96);
+// the record's zoom table, 16 bytes a step (src/fw/facts.mjs lensZoomTable: E143's 1164, the E144 family's 1156)
+const lensZoomTable = () => fact('lens_record.zoom_table', LENS_ZOOM_TABLE_E143);
+const LENS_DERIVE = [A(0x502A63C2), A(0x50129A3E), A(0x50129980), A(0x501299A2)], LENS_FOCAL_NOW = A(0x50129980);
+const LENS_ID = [0x00, 0x00, 0x19, 0x10, 0x00, 0x00], LENS_NAME = '12-40mm F2.8 PRO';
+const LENS_ZOOM = [12, 14, 17, 20, 25, 30, 35, 40], LENS_AP = [761, 2283];    // mm; APEX x 256 (F2.8, F22)
+// S-EXPOSE: the AE result objects (one per metering mode), the setter, the plan and its output
+const BV_OBJECTS = [0xC12A, 0xC0BA, 0xC0CA], PROP_SET = A(0x5004188B), EXPOSE_CALC = A(0x50597E82);
+const AE_PLAN = A(0x62A919DC), PLAN = { tv: 6, sv: 10, av: 14 }, STATE_SHOOTING = 0x0108;
+// S-DISPFRAME: CPU 3's task DISP_FRAME (id 0x300d, entry 0x5100d05a; the same image) run on the lab CPU. Its start: the
+// frame colour table (0x51016eb1) and the data pointers of three settings objects (12417, 61473, 35185 = 0x3081, 0xf021,
+// 0x8971 -> 0x62f4fe60/64/68; 0x500417b0 returns an object's data, and the draws read the values through the property
+// read with them, 0x5100d469 and 0x5100da04: the still aspect among them; called frame bitmaps here before, D). The
+// TFT channel's eight face-plane colours (+0xD00, 0x501e061a), which the channel setup converts from that table
+// (0x501db1b4: 0x51016e3e, then Cr Cb Y as below) and which the lab's TFT bring-up set from a table not yet filled. Each
+// post to CPU 3 (ring [3][0], function 0x5002587a, argument = the bits of DISP_FRAME's flag) runs one turn of its loop
+// (0x5100d0a5..0x5100d150, ported in dispframe_turn) natively: 0x5100dfbc, then 0x5100d19e (erase) or 0x5100d1b8 (draw).
+// A build that traces its face colour setter has it placed by src/fw/facts.mjs faceColourSet (bin/port.mjs).
+const DF_COLOUR_INIT = A(0x51016EB1), DF_COLOUR = A(0x51016E3E), PROP_DATA = A(0x500417B0), FACE_COLOUR_SET = A(0x501E061A);
+const DF_SETTINGS = [[12417, A(0x62F4FE60)], [61473, A(0x62F4FE64)], [35185, A(0x62F4FE68)]];
+const DF_STATE = A(0x5100DFBC), DF_ERASE = A(0x5100D19E), DF_DRAW = A(0x5100D1B8), DF_FLUSH_RETURN = A(0x5100D2A7), K_CFLUSH = A(0x5004E68A);
+const DF_MODE = A(0xA3209010), DF_MASK = A(0xA3209012), DF_PENDING = A(0x62F4FE57), TFT_CHANNEL = 2, EVF_CHANNEL = 1, FACE_COLOURS = 8;
+const TFT_FRAME_STATE = A(0xA32DDAF6), DF_FUNCTIONS = [DF_COLOUR_INIT, DF_COLOUR, FACE_COLOUR_SET, DF_STATE, DF_ERASE, DF_DRAW];
+// DISP_FRAME's wait for the frame plane's buffer swap (0x5100d398..: while the channel's shown address is one of its two
+// buffers, OlyTaSS(1) and read again, 0x501c4291) sleeps on the display clock (A10, as the display task's sleeps do):
+// natively the lab task would sleep with no timer to wake it.
+const DF_SWAP_SLEEPS = new Set([A(0x5100D3C5), A(0x5100D424)]), OLYTASS = A(0x5002C6E5);   // 0xa32ddaf4 + 2: 0 when the TFT display setup's configuration word is 0xFACE
+// S-TAKEFRAME / S-AFOSD: the CPU 1 side of the frame plane, the shared-memory API DISP_FRAME reads: the frame display
+// mode (0x500256d9, the TAKE module's 0x5039f583 at live view) and the AF module's OSD upload (0x500257ce: indicator, frame
+// count, frames of cx, cy, w, h; upload_af_info 0x508c8554).
+// FRAME_MODE_SUBJECT: the subject (face) frames' bit, TAKE's request 1 (0x5039f583; docs/om1-subject-spec.md 5.1).
+const FRAME_MODE_SET = A(0x500256D9), AF_UPLOAD = A(0x500257CE), FRAME_MODE_AF = 4, FRAME_MODE_SUBJECT = 1, AF_FRAME = [400, 300, 60, 60];
+const INDICATOR_FOCUS = 1, INDICATOR_NO_FOCUS = 9;
+// S-AFLOCK, the AF beep's inputs (D unless tagged; the comment the stand-in's description refers to). The GUI's
+// SubAppMDLFocus::changedFocus 0x5105260c (event 0x03000030, after END_FOCUS) plays it through playAfSound 0x51052444
+// only when the application's getCondition (OlyHfwOpeShoot 0x50ad8b37) answers isFocus 1 and indicator 1 and no rec
+// view (0x5105268b..0x51052707), and the sound control's playTarget 0x50b758b4 refuses sound 0 ("NOT READY",
+// 0x50b75962) unless the shared take status's word 0 has one of the bits 2, 4, 8 or 0x1000000 (0x50b758fa..0x50b7592f).
+// In the lab nothing writes them: the sequence parts and the take capability run only with the HLS components, the AF
+// module's init does not run (X: isFocus 0, indicator 0, word 0 0 at S1).
+// - The take status TraShareTakeStatus: its words 0x62af6d00 + 4 i (getter 0x50ab5716(i)) are set by 0x50ab61ee(bits
+//   | i << 28) and cleared by 0x50ab52ad(bits | i << 28), both under the status lock (0x50ab2948(5)). Word 0 holds
+//   the still sequence's states: CmpSqp_SequencePartsBase's state entries OR their state's bit, after STANDBY's
+//   entry clears the four words and sets 1 (0x50c89d3a, from the entry that logs "entrySTANDBY_ErrorEvent",
+//   0x50c89da1). The entries that log their state's name set READY_TRIG2 8 (0x50c88ae5, "entryREADY_TRIG2"),
+//   END_WAIT 0x400, MOV_END 0x8000, MOV_READY_FINISH 0x1000, MOV_RECORDING 0x2000 and MOV_SELFTIMER_WAIT 0x4000;
+//   they lie in their names' alphabetical order. The entries that set 2 (0x50c87e53 and its 0x50c88554: 0x50c88056,
+//   0x50c88569) and 4 (0x50c886e7 and its 0x50c88aa4: 0x50c88915, 0x50c88abb) are READY's and READY_FINISH's: the
+//   subclass CmpSqp_SequencePartsZeroLag's entry that logs "[%s][%d] entryREADY " (0x50cd9243) calls 0x50c87e53
+//   (0x50cd926e), the one that logs "[%s][%d] entryREADY_FINISH " (0x50cd927e) calls 0x50c886e7 (0x50cd92e4), and its
+//   STANDBY entry calls 0x50c89da1 (0x50cd922b). playTarget's four bits are then READY, READY_FINISH, READY_TRIG2 and
+//   0x1000000 (0x50c89b96, one of the entries between READY_TRIG2's and STANDBY's; which state is ?: by the order
+//   SECOND_WAIT or SELFTIMER_WAIT, but the subclass's SECOND_WAIT entry 0x50cda9b0 sets 0x200 itself, 0x50cda9eb).
+//   playTarget's test also reads word 1: with a word-0 bit set, either bit 0x4 or bit 0x10000000 of word 1 still gives
+//   NOT READY (0x50b75939..0x50b75948); the lab's word 1 stays 0. READY_FINISH is the state of the AF lock (I: READY is
+//   entered on S1, "guardTrig1KeyIn_STANDBY_To_READY", and the AE/AF completion leaves it). S1 down sets READY's bit
+//   and END_FOCUS(OK) READY_FINISH's through the setter; S1 up clears the two through the clear (on the camera the
+//   sequence's return to STANDBY clears the words and sets STANDBY's 1, which the lab's words, never STANDBY's, do not
+//   get)
+// - isFocus: CapTre_TakeReady::notifyAFOK 0x50bc9551 (CapTak_Take) stores 1 at +280 of the take information
+//   (0x50bc95f4), the word 0x62af6e28 that getCondition copies (0x50ab5576, 0x50ab55c0); written 1 at END_FOCUS(OK),
+//   0 at S1 up (the take information's reset 0x50ab5243 writes 0 there, 0x50ab5280; when the sequence resets it is ?)
+// - the indicator: getCondition's api_rec 0x50413486 calls the AF module's state getter 0x509b06f6 (through
+//   0x503c436c) for a record {u16 indicator, u16, u16} and takes the indicator when it is 1 or 2 (0x504134d7..e4);
+//   with the module's state flag (0xa33d955c) 0, the lab's, the getter writes zeros (0x509b06f6..0x509b0711). While
+//   the AF lock holds, S-AFLOCK answers the getter with {1, 0, 0}: in focus, S-AFOSD's indicator (that the getter's
+//   record and the OSD upload's share the code 1 is I); otherwise it runs natively
+// The take status's and the getter's addresses are E143's (not ported): S-AFLOCK runs on E143 only, and only while
+// UI_OUT runs, so the beep's request has a reader (H-UIOUTSTART)
+const TAKE_STATUS_SET = A(0x50AB61EE), TAKE_STATUS_CLEAR = A(0x50AB52AD), TAKE_STATUS_GET = A(0x50AB5716);
+const TAKE_IS_FOCUS = A(0x62AF6E28), AF_STATE_GET = A(0x509B06F6);
+// S-AFRESULT's AF state, the AF beep on S-TAKEPIC's native route (E143 while UI_OUT runs; docs/hle-gaps/4.3.md
+// 4.3.34; D unless tagged). There the sequence posts END_FOCUS itself, and the application's callback switch turns it
+// into the same GUI event 0x03000030 (its table 0x613062e0 holds the ids less 2: 212 -> 0x51082356), which in the
+// GUI's state on this route goes to 0x51052b6f (X; under camapp 1 to changedFocus 0x5105260c): the same test as
+// changedFocus's (getCondition, then isFocus 1, the indicator 1 and no rec view, 0x51052c37..0x51052c4c) before
+// playAfSound. Of S-AFLOCK's inputs the components give all but one natively (X): isFocus (notifyAFOK 0x50bc9551 at
+// 781), the take status's READY and READY_FINISH bits (the sequence parts) and the re-arm (the sequence's
+// END_SHOOTING_PICTURE at S1 up, GUI event 0x0300000f, whose handler clears afSound at 0x51052429; no CBS_AF_LOCK).
+// The indicator is not: the AF module's state getter writes zeros while TAKE_FOCUS's ready byte 0xa33d955c is 0 (its
+// module init 0x509a0e37, the boot stage 0x501e94a5 at 0x501e9541, is not run by the player), and with it set copies
+// the AF library's record ((0xa33b25b0) through 0x508c8442, at 0x509b0788) only where TAKE_FOCUS's context
+// (0xa33d9560) has +47 set and neither +37 nor 0x509af672 answers (0x509b073b..0x509b0791): the AF's own state, which
+// the AF library and FCS keep (not run, docs/hle-gaps/4.1.md 4.1.8). So while S-AFRESULT's in-focus result holds, from
+// its publish to S1 up (I, as S-AFLOCK's lock), the getter answers {1, 0, 0}, S-AFLOCK's answer; with a not-in-focus
+// result, or none, it runs natively (zeros: no beep)
+const SEQ_READY = 0x2, SEQ_READY_FINISH = 0x4, AF_INDICATOR_FOCUS = 1;
+// - the AF lock's callback: CBS_AF_LOCK is 155 in the CBS name table (0x60dcfb68, src/fw/facts.mjs cbsIds); the
+//   shooting reactive posts it through its post 0x50af4451 from its "haL" case with 1 or 0 by its event's field
+//   (0x50af4b73..0x50af4ba6), and the application's callback switch (0x5108226d, case 0x510824af) turns 1 into the GUI
+//   event 0x0300002c and anything else into 0x0300002d. 0x0300002c's rows include changedFocus's sibling 0x51052713
+//   (which plays through playAfSound too); 0x0300002d's include clearAfSound 0x5105241b and 0x5105254f, which calls it
+//   (the event rows {event, 1, 1, handler} at 0x512c955c and on). clearAfSound clears the GUI's afSound flag
+//   (0x62b2e0c4) when 0x51069d6d answers 0 (0x5105241e..0x51052429), and playAfSound plays only while that flag is 0.
+//   That the camera's sequence posts CBS_AF_LOCK(1) at the AF lock and CBS_AF_LOCK(0) at its release, so that each half
+//   press in focus beeps once, is I (by the names; the reactive's event and its field are not traced to the AF module).
+//   S-AFLOCK posts them so (X: with them the second half press beeps, without them it does not, afBeepSession)
+const CBS_AF_LOCK = 155;
+// S-SETSAVE: the settings store's save to flash (0x500421cd: when the store is dirty, 0x5003f5dd copies it to the next
+// flash slot, K-CFLUSH, then programs the flash controller 0x98d01800, which the lab does not have). The application
+// calls it when the menu closes (0x503f019d).
+// S-OUTDISP: the application's choice of output, getOutputDisplay (0x5104fd44: d0 = 2 TFT, 3 EVF, 5 EVF, 6 INTERNAL_EVF,
+// ...), which its output switch (0x5104fb9b) compares with the current output and sends to the GUI as request 131.
+// Under control camapp 3 the display switch is the firmware's own output change (play.mjs native_switch), which sets
+// the session's device before the eye sensor's event: S-OUTDISP's EVF answer is then the input that starts it
+// (docs/hle-gaps/4.3.md 4.3.10), with no OPEN or H-CONNECT of the lab's
+const OUTPUT_DISPLAY = A(0x5104FD44), OUTPUT_INTERNAL_EVF = 6;
+// S-THROUGH: OlyHfwOpeShoot::ctrlAutoThrough(ctrl), 0 as the menu opens, 1 as it closes (bin/port.mjs places it by
+// src/fw/facts.mjs shootingService, the function that loads its trace)
+const AUTO_THROUGH = A(0x50ABD373);
+const SET_SAVE = A(0x500421CD), SET_SAVE_RETURNS = new Set([A(0x503F01A4)]);
+// the function direct start past its checks, where the function's id is kept at (28,sp) (E143, the entry's second
+// instruction; another build keeps it there or in a register, fact 'func_direct.id', src/fw/facts.mjs funcDirect,
+// which bin/port.mjs also places the start by)
+// RECORDING_MOVIE's id is its row's in the function name table, rows {id, 2, name} from NONE's (E143: the table
+// 0x612c303c, row 27 at 0x612c3180, D); a build whose table numbers it otherwise gives it as func_movie
+// (src/fw/models.mjs: E147 28), and E143's 27 holds where REC was seen to start function 27 (E146 and E139, X)
+const FUNC_DIRECT_RUN = A(0x51068E37), FUNC_RECORDING_MOVIE = MODEL_INFO.func_movie ?? 27;
+// The page's texts for the camera application's stand-ins, kept apart from playui.mjs STAND_INS; the Stand-ins tab
+// shows both (src/lab/playapi.mjs standInRows).
+export const CAMAPP_STAND_INS = {
+  "H-GUIBYAPP": "the lab's bring-up does not create the GUI (the creator 0x5108bc37): the application's start does, from CA_MAIN's code (0x510609ce), as on the camera; the lab takes the GUI's task and OSD records after it. Created twice, the lab's idle GUI kept a root of output 0 and one of the two buffers of OSD layer 1 (the registry 0x62b26528), so the shown root's double buffer had layer 1 on one side only: on the EVF the bottom bar and most of the information were missing in every other frame (docs/om1-shutter-spec.md section 7 item 59)",
+"S-CAMAPP": "the camera application runs natively in every session: the event broker init 0x502a48b6, then the boot chain's HighLevel steps (0x50ab222a, 0x50ab22bc), in the start tasks' order, and act_tsk(58) at bring-up; its task entries are allowed, its nine module-9 readers join S-TAKEOVER's, its output-device read (0x50b76dbe) joins S-PROP; the application maps keys and moves the GUI itself (docs/om1-shutter-spec.md section 7); control camapp 2 starts a session with the HLS components running too; control camapp 3 runs them with the transaction path native, the OXF main thread started before HL_INIT",
+  "S-MODACK": "the module tasks do not run: every request the application's API sender posts to a module queue (OlyQeWr returning to 0x503eba07; E143's target table's module queues, on another body its own table's entries at the same targets, src/fw/facts.mjs apiTargets, and those a body's src/fw/models.mjs modack_queues adds: E132's CATEGORY_MAIN and LOGGER_MAIN) is answered after the step with [status 0, token, word 3] to the reply queue in its word 0, the layout of DISPLAY's replies (0x501c48bf); every synchronous send (0x5002e39d) the lab otherwise refuses returns E_OK. Nothing a module would write back is written (I). The request's message is taken as the module's task would take it: OlyQeWr returns E_OK and the message is not left in the kernel's queue, which no task reads (until 2026-11-10 it was left there, and a module queue filled: PLAY_EXEC holds two messages, so under control camapp 3 the third play request blocked the OXF main thread for good, X; docs/hle-gaps/4.3.md 4.3.2). The queues of the modules that run natively are left to them: the file module's FILECLBK with the card's file system, and with --audio on AUD_MAIN's AUD_EXEC (0x08; H-AUDSTART), synchronous sends included; with the native lens (H-LENSINIT) the requests to LENS_EXEC (0x2e) and LENS_COMMAND (0x31), whose tasks wait on them (X; until 2026-11-10 S-MODACK answered these too, and the tasks took the messages; the golden sessions post none, X), a synchronous send to them still returning E_OK",
+  "S-MODPOST": "(E143; on E146 and E147 the two the lab reaches, the take API's control 0x40 and TAKE_FUNC 29, matched by the body's own wrapper returns and messages that src/fw/facts.mjs takeRequests reads, the others of the list E143's only, their senders not read there) the posts to S-MODACK's module queues that do not come through the API sender, from code that runs in the application's own tasks, and that the module's task would take (docs/hle-gaps/4.1.md 4.1.11 enumerates every such sender, D): the API layer's direct posts to TAKE_EXEC (the take API's control 0x40, command 5; APIs 0x20014, 0x200a0, 0x200eb, 0x2006b: commands 14 to 17, 19, 20) and to TAKE_FUNC (APIs 0x20071, 0x20139, 0x20014: 5, 37, 54) and ZOOM_EXEC (API 0x20030: 2, 1, 9, 8, 7, 6) through the API's direct post 0x503ebe46 or TAKE's send 0x502ce57b, and TAKE_FUNC command 29 with the parameter 0x62a3f2be, which 0x503a05fb posts once while TAKE's start-up flag is 0 (D). TAKE_MAIN receives every TAKE_EXEC message, TAKE_FUNC and ZOOM's task every message of their queues, and none of these names a reply queue, so none is replied to (D: ZOOM's task replies only to a nonzero word 0). The lab reaches two (X): command 29 at control camapp 3's start and command 5 at its S2 once the through image runs. Each is taken as the module's task would take it: OlyQeWr returns E_OK and the message is not left in the kernel's queue; nothing the handler would do is done (I: as for S-MODACK's answers). Until 2026-11-10 those two stayed in their queues, one message each (X). Any other post of the kind stays in the queue, recorded with its sender and task, and the blocked-send guard names it when the queue is full (X: ZOOM_EXEC's command 3, which no sender of 4.1.11's scan posts, posted from the lab through 0x503ebe46, the queue holding one)",
+  "S-DISPSYNC": "the release of the GUI's synced display updates: while the application's sync word for a panel is set (CameraCommon::setDispSync, which E137's GUI asks for at the start), the GUI's update is a request of type 3, which leaves its buffers pending until an image sync; their one sender, the shooting sequence's stopRecView, does not run in an idle session, so E137's screen stayed blank (X). After each step the lab releases each device with such a request: both panels' sync words cleared through the application's setter, as stopRecView does, then the image sync of kind 1, whose event the display manager takes in the state the type-3 request leaves, and the pending buffers are committed (D). stopRecView's kind 2 is not taken there: under it E137's screen came only at its GUI's next update, a 250 ms redraw of a blinking item, and E125's GUI, which sends none, kept a one-colour frame (X). The camera releases it with the image's next update (on the E118 family, D: DevDpc_DispCtrlBase's imageUpdate() clears a panel's sync word after its image update once api_disp_Disp_Get_Wait_State answers 0, as setThroughPermit() and the still shooting component's rcvShtDrawThrough() do); the lab runs no image update and releases at the step's end (I: the camera's first one comes with its through image's start)",
+  "S-RVSTANDBY": "the rec view component in standby: the shooting components' RecView does not run; its entryStandby would store state 1 in the application's state word (fact recview), which starts at 0, and getRecViewState takes 0 for a rec view, so E142's GUI showed the rec view's items at the start (EVT_REC_DISP_RECVIEW, 0xf005) instead of the shooting screen (X). The lab stores 1 before the application starts; that the camera's component is in standby then is I",
+  "S-TRAACK": "(control camapp 1 and 2; camapp 1 is the default on every body but E143, and E143's with --camapp 1, docs/hle-gaps/4.3.md 4.3.30) the HLS transaction layer's synchronous exec (0x50af7cb9 / 0x50af7cbe) returns 0: no local handler is ever registered (on the camera either), so every transaction goes to the active state's components, where the shooting component CmpSht_ShootingComponent_NEW answers TRA 990 and 991; it runs only with the HLS components, and the remote channel answers 0xf0000001 (startShootingService fails on TRA 990 without it, X). With the file system native and its HLS side (card_fs.hls: E143, E146) the media control's start (TRA 1511; E146's 1509) also goes to S-MDACTRL (media.mjs). Under control camapp 3 it answers none (its list TRAACK_KEPT is empty): every transaction goes to the exec natively and, S-RPC lifted from the receiver's send and the remote-call method, to the components, which answer the start's 990 and the rest natively (X; docs/hle-gaps/4.1.md 4.1.5); so on E143's default session since 2026-12-03 it is not in use",
+  "S-TAKERDY": "(E143, E146 and E147, control camapp 3 without --take probe; on E146 and E147 the event and the packet's offsets are src/fw/facts.mjs takeRequests' reads, which find TAKE_MAIN's commands 0, 7 and 11 in the states E143's take them, docs/hle-gaps/4.1.md 4.1.13) what TAKE_MAIN sends, beyond S-MODACK's status, for the requests the shooting sequence's take capability makes of TAKE_EXEC through the API sender (docs/hle-gaps/4.1.md 4.1.12). The take-ready request (command 0 with the packet's kind 0: the take API's control 0x20 at S1) is answered with S-MODACK's status 0 and then TAKE's module event 0x04080032 {u16 0, event, 0} on the queue the request's packet names (+4, the take API's queue word, which TAKE_MAIN keeps on taking the request, 0x503c275c), the order, the queues and the messages TAKE_MAIN sends natively in the probe's session (its reply at RdyFcsRdy1's token 5, the event at RdyFcsRdy2's token 13, 0x503c3262; both to queue 6, the event's 12 bytes the stand-in's; X), from which Com_EvSenderManager builds the sequence's event 794 (TakeReadyFinish) and the sequence goes from its phase 102 to 103; that the camera's take-ready ends without a wait is I (its AF and AE come first). The stop of the take-ready at the S1 release (command 7) keeps S-MODACK's reply, TAKE_MAIN's own status 0 (D), from which the take capability's observer builds 793 (StopTakeReadyDone) and the sequence returns from END_WAIT (111) to its standby (101), where the keys are taken again (X). The take-picture request at S2 (command 11) is taken off the queue and not answered: TAKE_MAIN answers it when the picture is taken, and answered at once the rec view divides by the picture record's zero (X); the sequence then waits in its phase 106 and the keys are refused (the picture on the card is S-RELSEQ's). A command 0 of another kind keeps S-MODACK's status alone, logged. Until 2026-11-11 no take-ready ended: the sequence waited in phase 102 after the first S1 that passed its guard, and no key was taken after it. Since 2026-12-03 (E143 only; docs/hle-gaps/4.3.md 4.3.45) the movie recorder's prepare at REC in the dial's Movie, TAKE_EXEC command 2 sent synchronously (api_movie 0x503f1eda; its packet's kind word 0), which TAKE_MAIN's Idle takes with command 0's body (0x503a1172 / 0x503a1187, D) and answers as the take-ready (X, under --take probe with the send let through: its reply status 0 to the send's queue, then the event 0x04080032 to queue 6), gets S-MODACK's E_OK followed by that event to the packet's queue; on it the recorder's observer posts RecReady (344) and the recording starts (TAKE_FUNC 30 under S-MODACK). Until then the sequence was left in MOV_READY (113) by a REC at Movie and took no picture after it (4.3.44)",
+  "S-TAKEPIC": "(with S-TAKERDY, on with control camapp 3, so in E143's default session since 2026-12-03: the session option camapp_take_reply, the Player's take_reply, which a test's control sets false; E143, and E146 and E147 under --camapp 3 by the rules takeRequests and takeShot; docs/hle-gaps/4.1.md 4.1.16, 4.3.md 4.3.30) TAKE_MAIN's reply to the take-picture request (command 11), which S-TAKERDY otherwise takes and leaves unanswered. The request's packet names the application's shot (+0, CapBuf_TakeBuff's allocation through api_rec's API 0x20019, made natively at S2 under control camapp 3, X), so H-SHOTALLOC takes that shot for the lab's picture instead of allocating a second one, and leaves its free (API 0x2001a) to the application; H-TAKEFILLS fill its record (the EXIF set among them) and REC records the picture; then S-MODACK's reply {0, token, packet} goes to the request's reply queue, the form of TAKE_MAIN's reply 0x50399c4f, which its still states send from their token-69 handler 0x503b6e00 (StlRdy2, StlTake, StlEnd1, StlEnd2; D). When the camera's TAKE_MAIN sends it relative to REC is not read (I: after TAKE's fills, whose record the rec view reads on the reply). The sequence takes TakePictureDone (791) in phase 106, the rec view controller reads the shot's tag 0x9402 (two words, which it divides) through api_play 0x5040a86e natively, and 786 follows (its builders are CmpSts_RecordController's, D; X); the application's two requests to REC_EXEC_MAIN after 791 (commands 19 and 16, APIs 0x200d2 and 0x200d6) get S-MODACK's status alone (docs/hle-gaps/4.1.md 4.1.16). Since 2026-12-02 S-TAKECMPL's event follows the reply, and a release whose take-picture request S-TAKEPIC holds at S2 is the native sequence's alone: S-RELSEQ posts none of S2's callbacks for it, and the lab's picture is recorded at the capture's end, the exposure time after S2 as S-RELSEQ's END_SHOOTING_PICTURE was (I: TAKE's capture is not modelled), followed by the reply; a request held with no S2 in its step (a touch release: the sequence's own S1 and S2, docs/hle-gaps/4.3.md 4.3.40) starts its capture at the next tick (its step's end or an idle slice); with no card mounted no picture is recorded and the request stays held (docs/hle-gaps/4.1.md 4.1.17). On E143 S-THRTAKEOVER goes with it (CapThr's state word at the start, so the first S1 passes the sequence parts' guard; 4.3.30) With --take native's take_still (docs/hle-gaps/4.1.md 4.1.33, round 2; the default since round 3, the mutant takepic-hold the hold before TAKE_MAIN) the take-picture request goes to TAKE_MAIN natively and S-TAKEPIC stands in for the capture at StlTake's cam.c request 7 (packet type 1, its call's return 0x503b89f7): accepted, the lab's capture starts (the release counted, H-MECCOUNT, the shutter's sound) and at its end, the exposure time later, the request's slots are called with the events whose tokens StlTake waits for (0xb00 bit 1, 0x100 bits 0x20, 0x2000 and 0x40000, 0xb00, 0x500, 0x600, 0x700 and 0xc00 bit 2, then the completion; each after the settle of the last, the lab's order, I), the readout request 7 (type 6, 0x503b8f7b) with 0x100 bits 0x100 and 0x400 and its completion, and the synchronous requests 7 of type 9 or 10 and 137 accepted; TAKE_MAIN walks StlTake, StlEnd1 and StlEnd2 natively and makes its own fills of the shot's record (takepic, the lens fill, the third fill and the EXIF set; H-TAKEFILLS does not run); its reply to the take-picture request is taken off and posted after the lab's picture of the record TAKE filled (I: the picture's place), and StlEnd2 posts the take-complete event itself (no S-TAKECMPL)",
+  "S-TAKECMPL": "(with S-TAKEPIC; E143, and E146 and E147 by the event and the packet's offset src/fw/facts.mjs takeComplete reads at the places of both sites, docs/hle-gaps/4.1.md 4.1.19; docs/hle-gaps/4.1.md 4.1.17) TAKE's take-complete module event after TAKE_MAIN's reply to the take-picture request: StlEnd2's deferred function 0x503b409c posts 0x04080033 with parameter 0 through 0x502ce5e6 (at 0x503b41ef) to the queue word 0x62a4b5b4, which Standby's command 11 copies from the request packet's +4 (0x503b790c), then leaves StlEnd2 (D); the lab posts the same 12 bytes {u16 0, 0x04080033, 0} to that queue (6) after the reply. The application's event framework hands it to CapTak_NotifyTakeComplateObserver (registered for the code at 0x50bc9cf1), which sends CapTak_Take event 124; its case 0x50bca7ab notifies the subject at CapTak_Take's +2680, on which the record controller's CmpSts_ObserverNotifyTakePictureComplete (its +712) builds TakePictureComplete (790) (X). The sequence takes 790 in phase 106, posts END_EXPOSE, goes to phase 109 (786, RECORD_DONE_FIRSTIMAGE, END_RECORD), 110 and 111 on the releases (REQUEST_DISPLAY_RECVIEW) and back to STANDBY (101, END_SHOOTING_PICTURE), natively (X). That the camera's event comes right after the reply is I (StlEnd2 follows the still states whose token-69 handler sends the reply, D)",
+  "S-TAKEFREE": "(with S-TAKEPIC, E143, E146 and E147; docs/hle-gaps/4.1.md 4.1.19, 4.1.21: on E146 and E147 the request's offsets and the event are src/fw/facts.mjs takeFree's reads, their packets' HandleTarget at +100 and flag at +196) REC_IMAGE's take-free module event 0x040800f0 for the application's still record request: after 791 the application asks REC_EXEC_MAIN for command 16 (API 0x200d6), which S-MODACK answers with its status; REC_MAIN would copy the request's parameter block +8 into the packet's HandleTarget and +86 into its +220 (0x50539c50.., 0x5053a339, 0x50539d1a), and REC_IMAGE, after the image of that packet, publishes 0x040800f0 with HandleTarget through the module event post 0x50025095 where Free and +220 are set (0x505421a8..0x50542219; D). The lab recorded the picture at the capture's end, before that request, on a packet whose +220 is 0, so REC_IMAGE published nothing (X); for a request whose +8 names a shot S-TAKEPIC recorded and answered and whose +86 is not 0 (1 in the session, X), the lab publishes the same event through 0x50025095 before S-MODACK's reply. CapRec's observer for the code (0x50bf4e35) notifies its subject, on which the record controller's CmpSts_ObserverNotifyTakeFree builds TakeFree (788, the shot at +28) for the controller ahead of 787 and 786, and the application frees the shot through api_rec's free natively at the next S1 (CapBuf_TakeBuff's call 0x50b875c4; X). That REC_IMAGE's event comes as the request is taken is I: on the camera it follows REC_IMAGE's image of the request's packet, before REC_FILE's record and REC_MAIN's reply",
+  "S-AFRESULT": "(with S-TAKEPIC, E143, E146 and E147; docs/hle-gaps/4.1.md 4.1.18, 4.1.21, 4.1.24: on E146 and E147 the codes are src/fw/facts.mjs afResult's reads, and the focus-mode test's ids src/fw/facts.mjs halfAf's) TAKE_FOCUS's AF result at a half press: the function the AF library calls back with its result (0x509ad97d, registered through 0x508c1735) publishes the module event 0x04040024 (in focus) or 0x04040025 (not) with parameter 0 through the system's publish 0x50025088, then hands the result to TAKE_MAIN through TAKE_FOCUS's result callback 0x509ad948, before RdyFcsRdy2's take-ready event (D). The AF library and FCS do not run in the lab, so where S-TAKERDY finishes a take-ready and S1 runs an AF (the sequence's own focus-mode test, HALF_AF) the lab calls that publish with the code S-SCENE's live view gives (in focus unless nothing focusable is under the AF point, S-RELSEQ's old END_FOCUS rule; I), after S-MODACK's reply and before S-TAKERDY's event. Com_EvSenderManager maps the codes to CapAFL_Notify_OK (781) and CapAFL_Notify_NG (780); the sequence's READY (phase 102) takes them and sends END_FOCUS (TRA 1321) itself (0x50c8fa57 / 0x50c8f7c0 -> 0x50cad03e), whose parameter is the sequence's precedence-take flag (19 of its flag set 0x62b1c72c, set only by sendPrecedenceTakeCommand's QUICK_AF -> QUICK), 0 on a half press (D, X). S-RELSEQ then posts no focus callback at S1 (X). Its AF state (E143 while UI_OUT runs, H-UIOUTSTART; docs/hle-gaps/4.3.md 4.3.34): from an in-focus result's publish to S1 up the AF module's state getter 0x509b06f6 answers indicator 1, as S-AFLOCK answers it under camapp 1 (natively it writes zeros: TAKE_FOCUS's module init and the AF library do not run, so its ready byte and the AF's record are not set; the time is I); the GUI's handler of END_FOCUS's event on this route then plays the AF beep natively, isFocus, the take status and the afSound flag's re-arm at S1 up all native (X); with a not-in-focus result, or none, the getter runs natively and nothing plays",
+  "S-CARD": "a card in the SD slot. With the file system native (a body that runs it, src/fw/models.mjs card_fs; storage.mjs) the card is S-SDCARD's, which the firmware formats and mounts itself at the insertion, and S-CARD keeps only the HLS media mount state (0x60360bfc, 0x60360c08) at 8 and, since 2026-11-11, the first slot's media status (0x60360bec, placed on each body by its setter's SD store, src/fw/facts.mjs mediaStatus) at 0xf000, OK, as the HLS media manager would set them on the file layer's mount (the status stayed the image's 0, NO_MOUNT, before: the restriction table's erase mode, which wants OK or a protect status, kept E143's Delete from opening its dialog, docs/model-survey.md finding 138); since 2026-11-14 a session can start with the first slot empty (the card holder's out: host/session.mjs --no-card, or a card left out of the slot at the last power-off), and then the boot sends the card no insertion request and S-CARD sets that status to NOT_PRESENT, 0x1001, as the firmware's own media manager leaves an empty slot's (X: the second slot's under control camapp 3; S-MEDIA keeps the status at a removal and an insertion, media.mjs), and its record of each picture taken (S-RELSEQ's END_SHOOTING_PICTURE: its release, S-SCENE's scene, the clock and the lens at the capture), whose file S-RECFILE writes (on E143, E146, E147, the E118 family and the E144 family but E145 and E132 REC_FILE natively, from the packet of REC_IMAGE's own task on E143, E146 and E147 and from S-RECIMAGE's on the E144 and E118 families: rec.mjs). Where REC's recorder records the file (S-RECFILE's DCF steps) or REC_FILE does, the firmware's own DCF database counts it in the same session: the media API's image count (0x503feea4) and each picture's folder and number in playback are the database's (its fnode by index), S-CARD's image list retired; elsewhere the pictures are S-CARD's list, of folder 100 numbered from 1, the image count answering their number for type 1, and the database learns of each file at the next mount. The firmware answers the remaining shots and the movie time from the card. While the card is out of the slot (media.mjs S-MEDIA) the image count is 0; a format from the menu (S-MDACTRL) clears the records. On the other bodies the card has no file system: the card driver's detect state of the first slot is 2, inserted (src/fw/facts.mjs cardDetect), set before the application starts; the remaining-shots module query 0x50419164 answers 999 less the images; the movie time query 0x5042da58 answers a time left of 1:00:00 less the time recorded so far, and the current recording's time; a DCF remain count that tests only the drive status's error bits (MODEL_INFO.dcf_mount_test) is given the mount test E143's count makes, so it returns as not mounted. An image is its number, its exposure and S-SCENE's scene at the capture. On E143 and E146, whose second card slot the lab models (docs/hle-gaps/4.8.md 4.8.12; since 2026-11-22 E139, E134 and E125 too, whose save mode and slot are the settings their remaining-shots query reads and whose record controller is not read, so E143's controller's rule is taken there, I: 4.8.17): where no media manager runs S-CARD also mounts a card in the second slot (the manager's own request, the DCF numbering mount of drive 1) and sets the slots' media flags (15261 and 15262) by the manager's slot update's rule, 1 for a mounted slot (or a card with no file system) and 0 for an empty one (the flag alone, not the update's other work); and a picture goes to the card the firmware's save settings name, as the HLS record controller picks it: the save slot (setting 1130) in the save modes 0 and 1 (setting 1129), no picture where that slot has no mounted card; in Dual Same (4 and 5) both mounted cards, the packet's Media 0 and Media2 1 with the mode, which REC_FILE's own double-slot record writes on both (docs/hle-gaps/4.8.md 4.8.14), or with the arrow up (5) the one mounted card; Dual Independent (2 and 3) the same on E143 where the shot record's two slots' image settings are alike (one image on both cards, docs/hle-gaps/4.8.md 4.8.20), a stop where they differ (REC_IMAGE's second image, not read); 2 and 4 with one card stop the session",
+  "S-PLAYSEQ": "the play module's notifications: each asynchronous HLS play request (OlyHfwOpePlyComAsyncRsb::execute 0x50ad26fb) is finished after the step by its notify function (0x50ad2bc2) with the request's id and kind 2, as the module would: startPlayService (0) makes PlyCom's callback post CBS_END and the GUI leave ID_ST_PREPARE, startSingleFrame (8) and moveCurrent (9) make the single-frame callback post CBS_FINISH_DRAW and the GUI show the image. While a request's transaction runs (S-TRAACK) the module's answer is written: canMoveCurrent (sync 344) can move whenever there are two images or more (they wrap around), moveCurrent's result is 1 and the image shown moves (direction 3 left, 4 right). Where PlyCom asks the play module rather than a component (the E118 family always), getNumber (sync 5) is answered with the image's index, file number and folder, getStillInfo (sync 3) with the picture's own record: the date the camera's clock gave at the capture (the family's default while its clock is not set: 2016-01-01 00:00 on E122, 2015-01-01 on E118 and E120), its file's JPEG size, the release's exposure and the lens's focal length at the capture; getHistogram (sync 7) is answered empty (the lab decodes no picture), getImageType (sync 2) with a still's type, 1, the type E143's component gives the DCF file type of the lab's pictures (docs/model-survey.md finding 108), isProtect (303) with the shown picture's attribute, bit 0 (finding 155), and isRecording (304), getSelectPicNumber (306) and getShortMovieAlbumNo (501), which read the same response word, with 0 (finding 109); any other synchronous request is logged as not answered, its response left as the last answer left it. That every request finishes at once, with result 0 and no other data, is an inference from the callbacks (I). PlaySingleFrame::eraseCurrent (21) is performed with the firmware's own calls (H-OBJDEL) where the rule reads them and the DCF database holds the pictures, and then finished as the others: the single-frame callback posts CBS_ERASE_CURRENT, the GUI asks for the single frame again, and S-PLAYSEQ shows the picture that took the erased one's index, the last where it was the last, none (the GUI's No Picture) where none is left (findings 137 to 139); for a protected picture, and on a body without those calls or whose database learns of the files only at a mount, it is refused. The other requests that erase from the card (the single frame's erase all 23, PlyCom::erase 301, PlaySelect::eraseCurrent 510, the light box's eraseCurrent 395 and erase 396, the index playback's eraseAlbum 497; the same ids on the 19 bodies, D) are refused at their execute, and the synchronous PlayRecord::erase (265) at its request: their component paths are not read, and finishing one would keep the file (finding 110). The requests that save an edit's file (EditResize::save 120, EditTrimming 131, EditColor 142, EditRedEyeAdjust 164, EditShadowAdjust 173, EditBeautyAdjust 186, EditAspect 281, EditRaw::save 284, EditImageOverlay 331, EditRaw's saveCurrentModeEdit 404, saveCustomEdit 408 and saveArtBktEdit 456, PlyMov::saveEditMovie 477, the same ids on the 19 bodies; EditMovie::save's 533 and 535 on E134, E125, E130, E145, E133, E129 and E132; D) are refused at their execute too: the lab runs no edit, and until 2026-11-11 one was finished as a success with no file written (finding 141)",
+  "H-OBJDEL": "(S-PLAYSEQ's eraseCurrent, on a body whose calls the rule reads, src/fw/facts.mjs pictureErase: E143, E146, E147 and the E144 family's bodies whose REC_FILE runs natively) the erase the play component makes, by the firmware's own calls in its order (E143's CmpPls_PlaySingleComponent::erase_current_start_enter 0x50c2c35f and the select execute's delete step 0x50c3492b, D), each made from the lab's task: the media API's attribute of the picture shown (0x503fdcb1: the fnode's byte +89, bit 0 the DCF edit's lock), for which the component answers 0xf000003a and erases nothing (the lab refuses it: how that answer reaches the GUI is not read), then the picture file API's object delete (0x503fd974: drive, the picture's index, the whole object), which posts FILECLBK the DCF edit's object delete (code 0x21, DCFED_OBJ_DEL) with the API's reply queue. FILECLBK runs it natively (0x50872887): dosfile's FILE_DELETE_FILE marks the directory entry deleted and frees the cluster chain in the FAT and FSInfo, the folder is removed where it is left empty, and the DCF database's delete mount takes the picture out of its lists, its counts and its numbering; the application's event task takes the reply. A reply status other than 0 stops the session (the component's error path is not read). The lab then follows the component's update after the reply (0x50bc09e6): the pictures are the database's again and the image shown keeps its index or takes the count. Not run: the component's progress notifications, its album test (Get_Album_Num, the short-movie albums 100 to 165), a RAW + JPEG object's part by the setting 139 (the lab's pictures are JPEG alone), and the delete step's other calls before the object delete (its gate, whose answer other than 0 takes another path, the access slot's set and the media access lamp's start; docs/model-survey.md finding 137, D, not read further)",
+  "S-PLAYCOMP": "the play component's answers (Cmp_PlayComponentBase, which only the HLS components create; OlyHfwOpePlyCom's wrappers 0x50acf156..0x50acf356 are answered in its place) for the image S-PLAYSEQ shows, the newest: getNumber its index, file number and folder 100, getStillInfo the picture's own record as S-PLAYSEQ's answer holds it (the date the camera's clock gave at the capture, its JPEG's size, its exposure time, f-number, bias and ISO from S-SCENE at the capture, 1/125 s alone without it, and the lens's focal length at the capture), get_img_type a still's type, 1 (as S-PLAYSEQ's getImageType, docs/model-survey.md finding 108; 0 before 2026-11-10), isProtect the picture's attribute bit 0, the DCF edit's lock, as the play start read it (finding 139; 0 before 2026-11-11), no recording; a move's completion clears the single-move state (0x60362a7c), as the component's start_single_move_current does. The other wrappers answer 0, each logged (I)",
+  "S-PLAYVIEW": "(with S-SCENE's live view) while the GUI shows a card image, from startSingleFrame's finish to endPlayService (sync request 1) or the erase of the last picture (H-OBJDEL; then as at a play start with none, I), the live-view plane holds the frame S-SCENE renders again from the scene kept with the image (black for an image taken without it): the camera would decode the file onto its image plane, which the lab does not have (I: same plane, same scaling as S-RECVIEW)",
+  "S-DISPFRAME": "CPU 3's task DISP_FRAME on the lab CPU: its start (the frame colour table 0x51016eb1, the data pointers of the three settings objects its draws read), the TFT and EVF channels' eight face-plane colours converted from that table as the channel setup does (0x501db1b4), the TFT frame-state byte 0xa32ddaf6 at 0 (the value of a display setup with the configuration word 0xFACE, I), and one turn of its loop, natively, for each post to its flag (ring [3][0], function 0x5002587a); its 1 ms sleeps while it waits for the frame plane's buffer swap (0x5100d398..) run on the display clock (A10), so the VSC latches the new address at a frame boundary. It draws the AF frames, the focus indicator and S-SUBJECT's subject frames into its 8-bit plane (VSC IMG3, format 2); the composite shows the plane under the A19 opt-in",
+  "S-RECVIEW": "(with S-SCENE's live view) from START_RECVIEW to END_RECVIEW (S-RELSEQ's; on S-TAKEPIC's native route, E143, E146 and E147, from the sequence's own REQUEST_DISPLAY_RECVIEW, CBS id 294, to its own END_RECVIEW, docs/hle-gaps/4.1.md 4.1.19) the live-view plane holds the frame S-SCENE rendered at the capture (S2 down, the exposure in use) instead of the live scene; the camera would show the developed image through its playback path, which the lab does not run (I)",
+  "S-TAKEFRAME": "the frame display mode the TAKE module sets for the live view (0x5039f583 -> 0x500256d9): 4, the AF frames and the indicator (the mask TAKE requests in S-AF is I); on E143, where MDET_DL runs natively, with 1 added (TAKE's request 1, the subject frames DISP_FRAME draws from MDET's frame table) while S-TAKEMDET has subject detection started and the live scene is shown, and taken away otherwise (I: TAKE's live-view request sets that bit unless one of its conditions clears it, which are not read in a running camera, docs/om1-subject-spec.md 5.1 and U10)",
+  "S-AFOSD": "the AF module's OSD upload (upload_af_info 0x508c8554 -> 0x500257ce) at S-RELSEQ's END_FOCUS (on S-AFRESULT's native route, at its AF result, by the same in-focus decision): in focus, indicator 1 and one frame at the AF target (centre 400, 300, 60 x 60 in DISP_FRAME's coordinates, I); not in focus, indicator 9 and no frame (I); at the S1 release, none; where S1 runs no AF (E143: MF or the half-press AF off, S-RELSEQ) no upload at all (I). A build whose frame plane has no AF upload (E145, the TG-7: modes 1 and 2 only, src/fw/facts.mjs framePlane) is given none: no code of its image stores the plane's mode-3 frames (X, a byte scan), so the camera's AF draws none there either (I)",
+  "S-AFLOCK": "(E143, while UI_OUT runs: H-UIOUTSTART) the AF lock as the shooting sequence, the take capability and the AF module would hold it, fed from S-RELSEQ's focus callbacks: S1 down sets the still sequence's READY bit (2) of the shared take status's word 0 and END_FOCUS(OK) its READY_FINISH bit (4), both through the status's own setter 0x50ab61ee (which bit is which state: D, the sequence parts' READY and READY_FINISH entries call the setters of 2 and 4), and the take information's isFocus (0x62af6e28) as CapTre_TakeReady::notifyAFOK stores it; while the lock holds the AF module's state getter 0x509b06f6 answers indicator 1, S-AFOSD's in-focus code (natively it answers 0: the module is not initialised in the lab); S1 up clears the two bits through the status's clear 0x50ab52ad and isFocus. The application's getCondition then sees the lock, and its changedFocus plays the AF beep natively through playAfSound, the sound control's playTarget and api_sound to UI_OUT's sound request (X: sound 0, volume 60, the settings id 18 the Setup item 1037 sets too; with the audio hardware it sounds, S-SOUNDRES's lab-made beep). The GUI plays it once per lock until its own afSound flag is cleared again: S-AFLOCK posts the AF lock's callback CBS_AF_LOCK (155) through S-RELSEQ's post, 1 after END_FOCUS(OK) and 0 at S1 up, and the application turns 0 into GUI event 0x0300002d, whose handlers clear the flag (D), so each half press in focus beeps once (X); that the camera's sequence posts it so is I (the shooting reactive's AF lock case posts CBS_AF_LOCK with 1 or 0, D; when the AF module raises it is not traced). Where S1 runs no AF (MF or the half-press AF off, S-RELSEQ) S1 down sets READY's and READY_FINISH's bits at once and nothing else: no isFocus, the getter native, no CBS_AF_LOCK, so no beep (X: control camapp 3's own sequence with TAKE native reaches READY_FINISH in S1's step in MF, the word 0x00100007, isFocus 0; docs/hle-gaps/4.3.md 4.3.8). Not installed under control camapp 2 (the HLS components run there)",
+  "S-SEQSTANDBY": "(E143, control camapp 1, the default until 2026-12-03 and --camapp 1 since (docs/hle-gaps/4.3.md 4.3.30), where no sequence controller exists; not under control camapp 2 or 3) the sequence parts' standby at OlyHfwOpeShoot's gate 0x50ab5f6f, which answers 1 only where the shooting phase query 0x50ab57e9 answers 101 (D). The HLS components' sequence parts answer 101 at the shooting screen and with the menu, the Super Control Panel or playback open, and 102 from S1 on (X: control camapp 3); without them the query answers 100 for good, so both forms of Shooting::setFocusModeChange (0x50adfbc3, 0x50adfb2a) returned 0xf0000058 and MODE_AF_CHANGE (535) was never written: the Fn lever's focus function (the factory lever function, the menu's mode2) was dead (X). The stand-in answers the gate's own call of the query (return 0x50ab5f74; the query's other call sites, 223 by a byte scan, are left alone) with 101 while the controller word (0x6035f024) is 0 and S-RELSEQ's release sequence is at rest: no shutter stage held, no callback of a release pending, no recording (I: that the camera's sequence is back in standby when the rec view ends). The lever then writes 535, 0 at API_LEVER_SW_1 and 1 at API_LEVER_SW_2, and the shooting screen shows S-AF or MF as under control camapp 3 (X: the same frames). The gate's third caller, OlyHfwLowApiWrap::getShutterSpeedLimit (0x50ac4792, with the mode dial at M or B), takes its standby branch too, as under control camapp 3 (X; docs/hle-gaps/4.3.md 4.3.8)",
+  "S-SUBJECT": "(on a body where MDET_DL does not run natively: none today, E143 runs it, S-MDETDL; with S-SCENE's live view, while the camera's subject-detection setting names a kind) the subject detection CPU 3's MDET would run: S-SCENE's subjects of that kind (the rider stands for motorsports) written into MDET's frame table as list records (four corners each, through DISP_FRAME's own transform taken back, so they land on the subject as the panel shows it), the getter's aspect pair and active byte set, the frame mode's subject bit added (I) and UP_FACE posted (0x50025747); DISP_FRAME reads the table through FACE's and MDET's getters and draws the frames natively (subject.mjs; docs/om1-subject-spec.md 5.1, 5.5)",
+  "S-TAKEMDET": "(E143, with S-SCENE's live view, while the camera's subject-detection setting names a kind) the requests TAKE and take_mov would make to MDET, which do not run in the lab: before the first, TAKE's registration of its LAF status-change callback (0x506d98ed through mdet_laf_dl_set_status_change_callback 0x506e68b4, as TAKE's start does at 0x506d8109), then mdet_dl_start(kind), mdet_dl_change_mode(kind) at a change of kind and mdet_dl_end at OFF, and one mdet_dl_offer_yc_data per S-SCENE frame step with the record {frame number, buffer id, 640 x 480, still, no digital zoom, DISP_FRAME's aspect code}, each natively from the lab task (LAF maps the offer's aspect code to the frame getter's aspect pair natively); the buffer id names a 640 x 480 YC buffer the stand-in takes from S-HEAP (not written: nothing reads its pixels), whose lock, address and release the YC buffer manager is answered for. TAKE's callback, when LAF's tracking status changes, posts TAKE its message 81, which stays in TAKE's queue: TAKE does not run. Its handler would hand take_mov the LAF mode bit of MDET's tracking (0x10, from TAKE's tracking sources), whose rise starts LAF's PDT / TRC side through TAKE_MOV's start and makes take_mov ask LAF for a chase cycle after its EMS1 run on every live-view frame; those frames come from the image pipeline's live-view sequencer, which does not run, and LAF started without them stops writing MDET's frame table (X), so the message is not served in a session (test_mdet.mjs serves it: the start and the end run natively). The LAF parameters and the chase requests are not made. On TAKE's native route (--take native) TAKE_FUNC makes TAKE's part itself (the callback's registration at its start, mdet_dl_start, change_mode and end, the frame mode's subject bit) and S-TAKEMDET makes the offers alone, at the kind TAKE's requests name (observed at their entries), while MDET's request slot is free and LAF is started; TAKE's own calls of take_mov's mode setter (its handler of message 81, its live-view rebuilds) go on with the tracking sources' bits (0x10, 0x100, 0x200, 0x400) cleared, for the reason above (X: with them MDET's frames stop; the mutants takemdet-requests and takemdet-laf, test_cpu3.mjs) (mdet.mjs; docs/om1-subject-spec.md 5.3, 5.7, 5.8, 5.9; docs/hle-gaps/4.1.md 4.1.32)",
+  "H-TAKEINIT": "(--take probe, E143) TAKE_FUNC's module init (0x502ccff8, USTART's call at 0x50024c2d) natively before the application starts, after USTART2's stage word 0xa32d6d58 is set to 1 as USTART2 sets it (0x5012abef; TAKE_FUNC_CP's start polls it), then TAKE_FUNC (task 105) and TAKE_FUNC_CP (task 106) started with act_tsk as USTART starts them after the init; the application's requests to TAKE_FUNC's queue (0x5e) then go to it natively, the synchronous ones included, and leave S-MODACK (src/lab/take.mjs; docs/hle-gaps/4.1.md 4.1.4)",
+  "S-TAKEREQ": "(--take probe, E143) the recording stand-in for every queue TAKE_FUNC and TAKE_FUNC_CP post to whose reader the lab does not run (BC_EXEC and CPU 2's MOV_COMMAND, SDET_EXEC, WB_MOV; TAKE_EXPOSE's and TAKE_POWER_MANAGER's queues go natively, H-TAKENBINIT, STB_EXTERNAL's, H-STBINIT, and TAKE_FOCUS's, H-TAKEFOCUS): each request is recorded (queue, command, parameter, token, synchronous or not, the sender) and dropped, and answered only where TAKE waits: a synchronous request returns the status 0 (TAKE_FUNC's own 0x502ce86d returns the reply's u16 status, 0x502ce8ba); a request whose reply queue is TAKE_FUNC_CP_POST (0x61) gets {status 0, its token, 0} there after the step, which TAKE_FUNC_CP's start sequence clears from its pending bits (0x502cdad7..0x502cdae3); BC_EXEC's commands 0 and 29, whose parameter BC's handler reads for a completion (0x5013ffd0), are followed by TAKE's own completion callback in it (0x502cdc0b, which posts token 0x80 to 0x61; that BC calls it is I), its commands 1 and 28 (TAKE_FUNC_CP's stop; BC reads no parameter) by the reply alone, and another command throws; a request with no reply queue is not answered. Posts to TAKE's own queues, to LENS_EXEC (the native lens) and TAKE's replies to its requesters go natively and are recorded. Any other queue throws (src/lab/take.mjs; docs/hle-gaps/4.1.md 4.1.4) With take_still (4.1.33, round 2) also StlTake's BC_EXEC commands 2 (token 58) and 25 (token 61) on TAKE_POST in BC's reply form {0, token, parameter} (0x5014a642); both handlers read the status alone (0x503b2889, 0x503b69fe)",
+  "S-TAKECAM": "(--take probe, E143) the camera driver's request switch (cam.c, 0x502a4a46) from TAKE's tasks. Without its init the request pool 0x6299726c was not built (the allocator handed request 148's handler address 0, which it takes as a failed allocation, logging 0x0a103000, X); with the first init natively (H-CAMINIT) requests 148 and 144 are accepted and queued as items of the driver's sequence engine, which nothing completes in the lab, and request 6 logs 0x0a273000 (X; I: the driver's front end would complete them after its second init, which touches devices the lab does not model). TAKE_FUNC_CP's start makes requests 148 and 6 and waits on flag TAKE_CAM_EVENT bit 1 for each (and, under camapp 3 with H-TAKEFOCUS, TAKE_MAIN's RdyFcsRdy1 request 144, 0x503c2e21, docs/hle-gaps/4.1.md 4.1.8); the stand-in records each, returns 0 and after the step calls the request's completion callback (+72, TAKE's 0x502cd4d0) natively with the status 0 and the request, as the driver calls it (0x502a4b92..0x502a4b96). Nothing the driver would do to the sensor is done (src/lab/take.mjs; docs/hle-gaps/4.1.md 4.1.4) Since 2026-12-04 (--take native; docs/hle-gaps/4.1.md 4.1.29): request 8 (the AF code's, 0x50908a84) gets no completion call whatever its +72 holds (its handler 0x501556fb..0x5015572b never reads +72, and the AF code's request on its stack leaves it unset: X, 0xa33d9591 after the menu's close), and the through request 7 (0x506defa2) ends: when TAKE_FUNC's through stop sets the stop word (0x506defad: 0x62a41624, which the request's frame callbacks read, 0x506dffaf) the stand-in calls its completion 0x506defc1 natively after the step with the status 0 and the request, as the driver calls a request's completion at its end (I: at the next frame), whose 0x506decc9 sets TAKE_FUNC's flag (0x60043120) bit 1 that the through stop waits on (0x503a40ee -> 0x503a50a5; X)",
+  "S-TAKEAE": "(--take native, E143; docs/hle-gaps/4.1.md 4.1.28, 4.1.29) TAKE_EXPOSE's work that waits on EXP's per-frame AE, which the lab does not run (the camera front end's frame events, docs/hle-gaps/4.2.md 4.2.3). (1) Its commands 0x500 (RdyFcsRdy2's: it posts EXP_MOVIE 0x509 and waits on EXP_MOVIE_POST while EXP_MOVIE waits on its flag 21 for the frame event 0x300), 0x600 (RdyFcsTake's, synchronous: its EXP call waits on EXP's semaphore, the id at 0x60042e92, which EXP_MOVIE's frame loop releases, then reads EXP's frame record) and 0x501 (RdyAbort's): from TAKE's tasks they are not posted; after the step the reply TAKE_EXPOSE sends after every command, {u16 status 0, token, parameter} to the request's word 0 (0x505916fd..0x50591717, D), goes there; a synchronous one's reply queue is TAKE_IMDFUNC, where TAKE's imd waits. (2) Since 4.1.29, EXP's side of TAKE_EXPOSE's other commands (0x400 and 0x503 at API_LEVER_SW_1, 0xa00 / 0xa01 at the through start and stop): a request EXP's API posts to EXP_MOVIE (0x50553942: {EXP_MOVIE_POST, 0, kind, request}, then a 12-byte wait there) is not posted, and EXP_MOVIE's answer, {u16 0, 0, 0} to EXP_MOVIE_POST (0x50585ccc, its status cleared at 0x50585d10, its one caller 0x50572416, D), goes there after the step; EXP's frame-synchronous evaluation 0x5058bf17 (from the API at 0x505537fc where object 14017 is not 1: a wait on EXP's semaphore, then EXP's frame record) is not run and returns 0, whereupon the API queues the request for EXP_MOVIE's frame loop and waits on EXP_MOVIE_POST (0x50553805..0x50553a97, D), where the same answer goes after the step. Kinds seen: 0x502, 0x507, 0x50d at the first S1, 0x504 after the through start, 0x500 and 0x801 at the through's start and stop (X); what EXP_MOVIE does with each is not read (?). The status 0 and the AE it stands for are I (S-EXPOSE stands in for the AE result; the AE result callbacks in the requests do not run); the properties 40979 and 40980 TAKE_EXPOSE writes around its reply are not written (I) (3) Since 4.1.31, EXP's flag wait 0x50585dc2 from TAKE_EXPOSE's task (EXP's API kinds 0x505, 0x506 and 0x510 hand EXP_MOVIE's frame loop the request through 0x62abd76c and wait on (0x60042fa0) bit 1, 0x50590069..0x50590080; D) is not waited (I: as if the frame loop had taken the request); from EXP_MOVIE's own task it runs natively With take_still (4.1.33, round 2) also TAKE_EXPOSE 0x601's callback: StlTake's 0x601 runs natively and keeps the parameter's +48 (0x503b7176, TAKE_POST token 84), which EXP's completion of the AE request the 0x601 launches calls through 0x50594488 -> (0x62abd7d0); the lab runs no EXP, so S-TAKEAE calls it (I). Since round 3 the AE stays open to TAKE_MAIN's still end: the callback and EXP_MOVIE's answer to the 0x601's 0x509 go after the step of TAKE_EXPOSE's still end 0x505919db (from TAKE_MAIN's 0x503b719f, StlTake's continuation 0x503b303f; or StlEnd2's exit where none came), which takes TAKE_EXPOSE out of its state 5 only while the 0x601's +45 and +48 are kept (0x50591b10..0x50591b24), and whose flag 0x62a4b874 has StlTake send TAKE_FOCUS 0x501, not RELEASE_END, so RdyAbort's 0x501 follows (4 -> 1); RdyFcsTake's 0x600 runs natively then (4 -> 5). The order is the firmware's need, the time I (EXP_MOVIE answers at the front end's frame event); the mutant no-aehold answers both after the 0x601's step (TAKE_EXPOSE left in 5, the control)",
+  "S-FCSREQ": "(--take native, E143; docs/hle-gaps/4.1.md 4.1.29) the AF library's requests to its two CPU 0 tasks, which the lab does not run: FCS_MOVIE (queue FCS_MOVIE_EXEC 0x1c, its loop 0x5090b27c) and FCS_IP (queue FCS_IP_EXEC 0xa3, its loop 0x50952a34). The AF library runs in its caller's task (TAKE_FOCUS's) and posts {reply queue, token, command, the AF context 0xa33b0090} to them (FCS_MOVIE: 0x508c3063 at 0x508c30b0, reply queue FCS_MOVIE_POST 0x1d; FCS_IP: 0x50954bee, reply queue FCS_IP_POST 0xa4). The posts are not made; the reply each task sends after every command, {u16 status, token, parameter} to word 0 (FCS_MOVIE 0x5090b2ec..0x5090b3d7 through 0x50988896; FCS_IP 0x50966f4e -> 0x50954c06 -> 0x506ea985; D), goes there after the step with status 0 (I: the command done). The AF library's waits on those queues read the u16 status alone (0x508c314d..0x508c31ff, D). Seen (X): 0x1700 to both at the through start (TAKE_FOCUS's LV_START), 0x1100 to FCS_MOVIE_EXEC at S1 after it (RELEASE_READY_START's AF request, 0x509ae67b -> 0x508bf76d). What the tasks do with them (the AF scan, phase detection on CPU 1, the lens) is not done",
+  "S-FCSRESULT": "(--take native, E143; docs/hle-gaps/4.1.md 4.1.29) the AF's end at a half press: after the step in which TAKE_FOCUS took RELEASE_READY_START (0x300) and left its result and end relays armed (its context's +108 and +116, TAKE_MAIN's token-2 and token-3 functions; at API_LEVER_SW_1, S-AF, X; in MF it calls them at once, 4.1.8), S-AFRESULT's publish of the AF result (0x04040024 in focus by S-SCENE's live view, else 0x04040025), then TAKE_FOCUS's result relay 0x509ad948 and end relay 0x509af010 natively, in that order, as the AF library's completion 0x50988a3d calls the request's result callback (0x509ad97d: the publish, then 0x509ad948 at 0x509aded9) and then its end callback (0x509af065, which reaches 0x509af010 at 0x509af118) (D). Not done: 0x509ad97d's store of the result in TAKE_FOCUS's context (+47..+49) and the AF library's own state, the AF itself; the result and its time (in S1's step) are I. After the power-on the lab's TAKE_FOCUS makes no AF request at S1 (no LV_START: its +14 is 0 and 0x509ae67b returns at 0x509ae68b, X); after the through start it makes one, which S-FCSREQ answers",
+  "H-TAKEMOV": "(--take native, E143; docs/hle-gaps/4.1.md 4.1.29) TAKE_MOV natively: its init 0x506e41fe (USTART2's stage 2_d at 0x501e8f74, before TAKE_MAIN's) and its task (task 0x70, the tid word 0x60042e06, entry 0x506e4326) started with act_tsk as the stage starts it (0x501e8f9c) after H-TAKEMAIN; it waits on its flag (0x6004309a) for bit 1 (0x506e458b) and bit 2 (0x503a7bd1: the function TAKE_FUNC hands it through 0x503a7bb8). TAKE_FUNC's through stop at the return to playback hands it 0x503a42ce (the movie detection's ends) and waits on its own flag for bit 0x200, which that function sets (X)",
+  "S-THRREADY": "(--take native, E143; docs/hle-gaps/4.1.md 4.1.31) TAKE_FUNC_CP's wait on its flag (0x600431a0) for bit 0x400000 in command 85 (a live-view mode update from TAKE_FUNC 29, e.g. the mode dial's change; 0x5039c812..0x5039c828) while TAKE's through image runs. The bit's one setter 0x5039f1bb is called by the deferred call 0x506ddec0 (at 0x506ddf22, when (0x62a3f392) is 1, (0x62a40fa6) is 1 and the guard (0x62a415bf) is 0, which it then sets at 0x506ddf2b; D), posted through 0x500503d4 by 0x506ddb3a / 0x506ddb0a, callbacks TAKE_FUNC's through builder registers (0x506da07a, 0x506da222), which the through request's frame path would reach (I: the chain from cam.c request 7's slots is not read). The lab runs no frame of that request (its history word 0x62a4164c stays 0, X). Where TAKE_FUNC_CP is about to wait, the through request is open, the history word is 0 and the guard is 0, the stand-in calls the setter natively after the step and stores the guard 1 as 0x506ddf2b does; the setter's other conditions are the deferred call's ((0x62a3f392) read 1, X). TAKE_FUNC waits on the same flag and bit in its through start (0x506d8927, where its argument's byte and its context's +232 read 1: a power-on in movie mode, docs/hle-gaps/4.1.md 4.1.41), answered the same way. Mutant no-thrready: TAKE_FUNC_CP 85 never replies, and a power-on in movie mode stays on the power-on screen",
+  "H-TAKENBINIT": "(--take probe, E143) TAKE's neighbour tasks TAKE_EXPOSE (task 103) and TAKE_POWER_MANAGER (task 131) natively, started after H-TAKEINIT as USTART2's stage 0x501e8e84 starts them: TAKE_EXPOSE's module init 0x50591220 (its call at 0x501e90bd) natively, then act_tsk of both (0x501e90d8, 0x501e936b); TAKE_POWER_MANAGER's init (0x502ce4d4) is TAKE_FUNC's init's second call, which H-TAKEINIT runs. Their queues (TAKE_EXPOSE 0x5b, TAKE_POWER_MANAGER_EXEC 0xd7, TAKE_POWER_MANAGER_POST 0xd8) leave S-TAKEREQ: TAKE_FUNC's synchronous request to TAKE_EXPOSE (0x502ce86d) runs natively and TAKE_EXPOSE replies on TAKE_FUNC_IMDFUNC itself; what they post to a queue the probe does not know throws. TAKE_EXPOSE's AE result writer 0x50596187 is observed: it does not run in the lab's scenarios, so S-EXPOSE is unchanged (src/lab/take.mjs; docs/hle-gaps/4.1.md 4.1.6)",
+  "S-TAKEUSF": "(--take probe, E143) the dust filter's gate-on API (0x50064a69, 'USF GATE CONTROL') from TAKE's tasks: TAKE_FUNC_CP's start asks it with its record {callback 0x502cdc97, 0} and waits on flag TAKE_FUNC_CP bit 1, which that callback's deferred count sets; the API drives the filter through the timer block at 0x9b880000, which the lab does not model. The stand-in records the call and after the step calls the record's callback natively with the status 0 and the record, as the filter's completion does (0x50064d40..0x50064d5b). The filter does not run (src/lab/take.mjs; docs/hle-gaps/4.1.md 4.1.4)",
+  "H-STBINIT": "(--take probe, E143) the strobe's tasks natively, after H-TAKEMAIN: STB_HANDLER_PROC (task 139, entry 0x501bb24a) and STB_EXTERNAL (task 101, 0x501b7465) started with act_tsk as USTART2's stage 0x501e8e84 starts them (0x501e8fbd, 0x501e8ff3; STB_CHARGE, which it starts between them, stays dormant: nothing on TAKE's requests asks it, X). STB_EXTERNAL's queue 0x57 leaves S-TAKEREQ: it answers TAKE_FUNC_CP's start's commands 1 and 4 (tokens 4 and 8) itself, over the hot shoe's channel (S-HOTSHOE), and its replies are recorded. A request it takes with a reply queue makes the step run lab time in 10 ms slices until it has replied, at most 1 s (more stops the session), as its requester's wait lets the camera's time run: with nothing on the shoe its own timers make the reply 1 + 64 + 20 ms after command 1 (D; X: 85.4 ms). STB_HANDLER_PROC runs the functions the strobe's timer handlers queue, among them the end of a channel-11 transfer (src/lab/take.mjs; docs/hle-gaps/4.12.md 4.12.1)",
+  "H-STBSEQ": "(--take native with the session's take_still, the default since 4.1.33 round 3; E143, and E146 and E147 by the port's map since 4.1.35; docs/hle-gaps/4.1.md 4.1.33) STB_SEQ's module init (0x501c169d, USTART2's call at 0x501e901b) natively after H-STBINIT, then STB_SEQ (task 102, the tid word 0x60042df2, entry 0x501c15c8) started with act_tsk as USTART2's stage starts it (0x501e9029); its queue STB_SEQ (0x58) then goes natively. The init writes the mechanism unit's +0x02c (0x5010a019(4) -> 0x5010e2cb, d0 & 7) between the mechanism's reference-counted power-on and power-off, and opens the strobe's control unit at 0x9b800000, writes its +0x024 = 1 and closes it (src/dev/mec.mjs). Checked: the two registers read 4 and 1 after it and STB_SEQ waits; StlRdy2's command 1 (token 45) is STB_SEQ's own, its reply TAKE_MAIN's (src/lab/take.mjs)",
+  "S-STLCAP": "(--take native with take_still; E143, E146 and E147; docs/hle-gaps/4.1.md 4.1.33, 4.1.35) TAKE_MAIN's StlRdy2 still request to the camera driver (cam.c request 7 from 0x503b8462): accepted (0); after the step its event-0x100 slot 0x503b8471 natively with the bit 0x10 (token 87, after 0x503a5166(1, 1) and 0x5039b88d() where 0x62a4af9c is 0) and the bit 0x100 (token 23, after 0x503b2c44(1) where 0x62a4af72 is not 1 and 0x62a4b0c4 is 0), then its completion 0x503b84ce (token 22 with the status 0), as cam.c's notifier 0x50155e66 calls a slot and the driver a completion (D). The front end's capture events themselves, their order and their times are not modelled (I: the lab's order)",
+  "S-TAKEBC": "(--take native with take_still; E143, E146 and E147; docs/hle-gaps/4.1.md 4.1.33, 4.1.35) BC's API 0x5013e7be from TAKE_MAIN with command 7 (StlRdy2's record 0x62a4b274 with the completion 0x503b994e, sent at 0x503b2c32): not run, as BC's driver (0x50145f7b) does not run in the lab; after the step the completion with the status 0 and the record, as BC's completion 0x5013ebee calls it (0x5013efcb..0x5013efda, D), which posts token 55 and clears StlRdy2's pending bit 0x20000 (0x503b69da). What BC's completion writes into the command's parameter first (0x5013ec34..) is not written (I). BC's other commands, and command 7 from other tasks, run natively Since round 2 (4.1.33) also StlTake's BC_EXEC command 2's driver completion: BC's command-2 handler (0x5014009f -> 0x501400bc) hands BC's driver the parameter's word 0, StlTake's 0x503b2ce8 (mailbox token 59, no argument read), called after S-TAKEREQ's reply (I: when BC's driver ends it). BC's API commands 10 and 23 from the capture's slots run natively (BC's driver refuses them with 0x2d000403 and 0x2d000001 and completes them, X)",
+  "S-HOTSHOE": "(--take probe, E143) the hot shoe's serial channel with nothing on the shoe (src/lab/shoe.mjs): PER_SIO channel 11, controller index 6 (registers 0x98580000..0x985800a0, allowed in the lab stub, which keeps what is written), mode 0 at 20833 per second, served at mode 0's transfer and receive starts (0x5005dc2c, 0x5005df40) for that index. PER_SIO's channel map is set first by its own setter (H-SIOMAP, as on the TG-5s) if nothing set it; PER_SIO's channel API, its configuration and close, the completions and the strobe's code run natively. A transfer's bytes go nowhere and it ends at the MN's next idle point (A-HOTSHOE-1) in interrupt context through the index's transmit completion, as mode 0's transmit handler ends it (0x5005ea80..0x5005ea99); a receive is kept, nothing arrives (A-HOTSHOE-2), and the index's close drops it. A polled transfer, an index of kind 1 and a second receive while one is kept stop the session. On the camera the index's interrupts (IRQs 205, 206, 207) are attached by the driver's init 0x5005d5c7, which the lab does not run, on CPU 0 (the board configuration's byte for index 6, D), the strobe's CPU, where the lab ends the transfer too. What an attached flash would answer is not modelled",
+  "A-HOTSHOE-1": "(--take probe, E143) a transfer on the hot shoe's channel takes no line time: it ends at the MN's next idle point (at 20833 per second a byte with a start and a stop bit takes 0.48 ms, I); every wait the strobe makes after a transfer is longer (1, 6, 20, 50 ms, D), so the order of events is the same",
+  "A-HOTSHOE-2": "(--take probe, E143) nothing is on the hot shoe and nothing reaches channel 11's receiver: a receive never ends and its first-byte event never fires. What the camera's receive line presents with an empty shoe (its pull, a break) is ?; the firmware itself reads 20 ms with no first byte after its ID exchange [0x55, 0x82] as no flash (D) and polls the shoe again about every 250 ms (D, X)",
+  "S-MDETDL": "(--cpu3 stand-in, or a body without CPU 3 in the lab; with CPU 3 native, the default on E143, H-CPU3MDET runs them on core 3) CPU 3's MDET tasks natively on the lab CPU: MDET_DL_REQ and MDET_DL_LDL (the MDET poster's return path serves ring [3][0] at once, S-CPU3: MDET's function in interrupt context), and MDET_E_SEND_CPU3 and MDET_CALC_MAIN_CPU3 when S-CPU3 serves one of LAF's event setters (the eleven 0x508017b4 names, which set MDET_E_SEND's flag 0x3007; it forwards each event to MDET_CALC_MAIN's queue 0x3005); each task whose flag has a bit it waits for, or whose queue a message, runs a turn of its body on a harness stack until it waits with nothing there; CPU 3's flags 0x3003..0x3007 and the queue 0x3005 are kept by the lab (OlyEvSt, iOlyEvSt, OlyEvWt, OlyEvCl and OlyQeWr, OlyQeRd on their ids, uITRON's semantics, the queue's 16-byte messages in order, waits without limit only); the offer's wait for the engine takes the deferred call's IRQ 53 (the driver's start), runs the lab clock to S-DML's completion and delivers IRQ 285, whose callback sets the flag; the post-processing, the subject records and LAF run natively, LAF writing MDET's frame table and posting UP_FACE after each offer; those posts wait for the call's return, where S-CPU3 serves them with one turn of DISP_FRAME, which draws the subject frames from that table. CPU 3's MDET code runs with the core register (0x8050) at 0, so the firmware's own tests for core 3 post to ring [3][0] what CPU 3 would call directly (the EMS2 clear 0x508251d2), which S-CPU3 serves after the turn (I). LAF's PDT and TRC sides run with the core register at 3, as their queues require: MDET_PDT_CPU3 and MDET_TRC_CPU3 (flags 0x300a's and 0x300b's words 0x600436dc / 0x600436e2, kept by the lab too) take a turn when their dispatch (0x50841edd, 0x508486c6), served by S-CPU3 in interrupt context, sets their flag; the deferred calls their drivers' interfaces post on CPU 3 (the opens, closes and starts) run after the turn through CPU 3's IRQ 53 handler, and a post from CPU 3 through any ring is an error. A turn's wait on the flag 0x300f (mdet_laf_stop_trc_pdt's, for TRC's and PDT's ends at LAF's end; its word 0x600436e8 kept by the lab too) serves CPU 3's ring at once, the dispatched tasks' turns running nested on a second harness stack, one level. No lab session posts a LAF event of its own: LAF's chase cycle needs take_mov's LAF parameters and chase requests, which follow TAKE_MOV's frame events (docs/om1-subject-spec.md 5.8, 5.9)",
+  "S-LEARNDATA": "the learning data's copy: learning_data_load's read of the kind's item of group 0x800f (9,383,936 bytes) to its destination is answered with the reader's record {address, size} and nothing is copied (the large-data block is not in the lab, the destination is not mapped, S-DML reads no weights); other groups run natively (mdet.mjs)",
+  "H-FCSAF": "(E143, at MDET's first request: S-TAKEMDET) three steps of the AF library's init (0x508bede6, which the boot chain calls at 0x501e9533 and the lab does not run) natively, in its order: 0x509748d7 (the AF target record's rebuild flag), 0x508c70c0 (the per-point table and the AF target record 0xa33b015c, built from the camera's AF target settings, objects 0x88b2, 0x84d1, 0x1dd1, 0x9a41, 0x1df1, 0x1e01) and 0x5099cbd9 (the info record whose pointer 0xa33d951c CPU 3's FCS call 0x508c00a3 writes and LAF reads; it was 0, so that call wrote and read low memory). LAF's AF area is then the AF target's cells in the 39 x 27 grid (the default centre 3 x 3 target: x 279..361, y 196..284 in MDET's 640 x 480 frame). The init's other steps log errors in the lab and do not run; a later change of the AF target is not followed (the AF library's settings step 0x508c388f does not run) (mdet.mjs; docs/om1-subject-spec.md 5.7)",
+  "H-MDETINIT": "(E143, at MDET's first request: S-TAKEMDET, after H-FCSAF) the boot chain's MDET steps after the DML driver's (0x501e9720..0x501e9733, which the lab does not run) natively, in its order: MDET's message queues (mdet_util_q_init 0x50855239, two queue records copied from ROM; without them PDT's and TRC's dispatches log errors), the PDT driver's init (0x507f9c18: IRQ 279 attached on CPU 3 with handler 0x507f9b4d, the unit opened and closed) and the TRC driver's (0x507fbdd9: IRQ 278, 0x507fbd0e); MDET's logger init 0x5080445f, the step's first part, does not run (mdet.mjs; docs/om1-subject-spec.md 5.8)",
+  "S-PDT": "the PDT / TRC unit (src/dev/pdt.mjs, board pdt): its registers as storage (the common page's resets and LLF tables, each engine's control words, parameters and results; any other address a bus error), a start of either engine (+0x2018 / +0x3018 bit 0) refused while the unit or the engine is held in reset, keeping the parameter image written since the last start (the debug API's pdt op), setting the result registers from the lab's words (none in a session: no camera flow the lab runs starts an engine) and completing after 2 ms of lab time (A-PDT-1) with status bit 0 (write 1 to clear) and IRQ 279 (PDT) or 278 (TRC), delivered by the lab through CPU 3's handler; neither engine's computation runs (docs/om1-subject-spec.md 5.8)",
+  "S-EMS1": "the EMS1 engine of the camera front end (src/dev/ems1.mjs, board ems1): its registers as storage (the state, start, control and channel words, the common parameters, the five area channels' registers of the driver's table 0x602a3820, the power words, the clock tables, the four look-up tables, which read back what was written; any other address a bus error), the status write 1 to clear, a start (+0x008 with a channel's run bit 5k + 4, while the state word is 0) keeping the parameter image written since the last start (the debug API's ems1 op) and completing after 1 ms of lab time (A-EMS1-1) with each run channel's status bit and IRQ 276; the result RAMs read the lab's words (none) or 0; a nonzero block trigger is refused; nothing is written to memory: the engine's computation (its motion, statistics and correlation outputs by DMA) does not run. No camera flow the lab runs makes an EMS1 job: test_mdet.mjs runs the firmware's driver on it (docs/om1-subject-spec.md 2.4, 5.9)",
+  "S-DML": "the DML engine (src/dev/dml.mjs, board dml): its registers as storage, the power words, a start (+0x010 = 1) that keeps the register image written since the last one (the debug API's dml op), zeroes the 9 classes of 32 records at (+0x1118) << 4, writes the records the lab gives (on E143 with S-TAKEMDET: S-SCENE's subjects of the offer's kind, each of them, placed in MDET's 640 x 480 frame through DISP_FRAME's own transform taken back, subject.mjs frames(), as body records of class 0 and the parts S-SCENE names at their own boxes in their class of the group, the racer's helmet in class 2 (part 2, I), all with score 0x0e00, mdet.mjs; MDET's own combination pairs each part with its body, docs/om1-subject-spec.md 5.6) and completes after 10 ms of lab time (A-DML-1) with status bit 14 (write 1 to clear) and IRQ 285; the network does not run",
+  "S-LENS": "(unless the lens runs natively: the default on E143, E146 and E147, S-LENSMCU; OM_EMU_LENS=stand-in for S-LENS there) a lens on the mount, the M.Zuiko 12-40mm F2.8 PRO: lens 0's attach and data-valid flags (0xa32d4b9a, 0xa32d4b98) are 1 and its record (0xa32caa8c -> the driver's static 0xa3193780) is filled through the driver's current copies and its own commits 0x502ac838 / 0x502acb96, the zoom entries at +1164; the field layout is the record dump's (0x50118662, 0x50118ab7, 0x50118d20), the values I (12-40 mm, F2.8-F22 as APEX x 256 761 / 2283); the driver's derived apertures and focal lengths run natively; the lens-ready byte 0xa32d4b94 is 1 (0x50127ba2 answers 1, not 0x21, which DISP_FRAME requires, I); set before the application starts",
+  "S-ZOOMNO": "(E129 and E132, the TG-5) the built-in lens's zoom number byte (fact lens.focal's zoom.word) is 1, the wide end, as the lens module's variable init (zoom.init, which the boot's lens init calls, D) stores it first; the init itself is not run, as it goes on to divide by a rate the lab leaves 0 (X). The focal length getter the EXIF set calls then runs natively at a capture and the picture's record carries its 4.5 mm (docs/model-survey.md finding 158); the lab moves no zoom. Set before the application starts",
+  "S-EXPOSE": "the brightness the exposure plan follows: the AE result objects 0xc12a / 0xc0ba / 0xc0ca (the AE result writer 0x50596187 copies them from EXP's result record, in the callback TAKE_EXPOSE puts in its AE request to EXP; one per metering mode, I; read natively only by the plan and the application's get by index, docs/hle-gaps/4.2.md 4.2.2) set through the property setter 0x5004188b to the scene's BV = (EV100 - 5) x 256 (S-SCENE's scene, else its default EV 12), the zoom step nearest its focal length; take_expose_calculate 0x50597e82 runs natively, once the application has started on the shooting screen (else, as on --take native, where the GUI reaches it only after TAKE's power-on through start, at the first pump that finds it there: docs/hle-gaps/4.1.md 4.1.32; the mutant no-exposeshoot keeps the start's call alone) and after each input on the shooting screen; its plan (0x62a919dc +6 Tv, +10 Sv, +14 Av) is the shutter, aperture and ISO the screen shows and, in S-SCENE's auto, the live view's and the captures' exposure. The camera meters the live view continuously (EXP's AE requests, not run: the lab never reaches the through start's request, and posted by hand it stops before the callback, docs/hle-gaps/4.2.md 4.2.2)",
+  "S-OUTDISP": "while the lab's display switch (SWITCH: H-CONNECT 131 with lOutput 7) has the EVF open, the application's getOutputDisplay (0x5104fd44) answers 6 (INTERNAL_EVF), the device H-CONNECT's lOutput 7 stands for; on the TFT it runs natively. Without it the application, told of the GUI's change, answers the TFT (its EVF branch needs a monitor position the lab's switch bits do not give, docs/om1-shutter-spec.md section 7 item 53) and sends 131 with lOutput 2, and the two alternate. The camera decides from the eye sensor, the monitor position and the settings (I). Under control camapp 3 it answers 6 from the start of a SWITCH to the EVF (play.mjs native_switch), the input that with H-EYESTATE starts the firmware's own output change (docs/hle-gaps/4.3.md 4.3.10)",
+  "S-OUTDEV": "(--hdmi on, a body where CapIod's singleton, its event 224's constructor and the property setter are placed: E143, E146, E147) the application's change of output device, TRA 588, which S-TRAACK answers at the exec: the part its component would do (CmpCst_Function, CmpSqp_SequencePartsBase: the IO-device capability's event 224 with the request's device), done after the step, the event built by its own constructor and dispatched to CapIod_IODevice natively, as its OXF thread would; CapIod opens the device natively (the HDMI output 8 at the plug), and S-PROP's output-device property follows the value CapIod writes. The components' own steps around it (the through image's bank, their reply to the transaction, the change's notification 494) are not done. Not used under control camapp 3: there the component answers TRA 588 natively and the device opens through it (X)",
+  "S-THROUGH": "(with S-SCENE's live view) the application's through-image control OlyHfwOpeShoot::ctrlAutoThrough (0x50abd373; ctrl 0 as the menu opens, 1 as it closes, D from its log) stops and restarts S-SCENE's frames: while stopped the live-view plane shows black (I: what the camera's plane shows while the through image is stopped). At the restart, where the channel's IMG1 no longer holds H-REQ's frame (img[0] taken by a request of the application's meanwhile: under control camapp 3 the menu's DISPLAY cmd 28 on the EVF carries an IMG1 entry of address 0, X), H-REQ's TH request is sent again after the step, as MVR_IMG's requests for the running through image would put IMG1 back (I; docs/hle-gaps/4.3.md 4.3.41)",
+  "S-SETSAVE": "the settings store's save to flash (0x500421cd, called by the application as the menu closes, return 0x503f01a4) returns 0 without saving, the value of its path for a store that is not dirty: the flash controller (0x98d01800) is not in the lab and persistence is not modelled; a call from anywhere else is an error",
+  "S-NVRAM": "(a host that keeps the camera's non-volatile state, env.nvram: bin/play.mjs by default, in ~/.om-emu/nvram-<model>.json, --nvram off / OM_EMU_NVRAM=off for a blank camera, OM_EMU_NVRAM=FILE elsewhere; the browser player by default, in OPFS, nvram=0 for a blank camera; on bodies whose build places its sites, E143, E146 and E147, X) the settings stores' saves run natively down to the NAND write 0x5003d9da (direct, or posted to the flash task through 0x5003d95c, whose callback runs after it), which writes the image to its mirror and to the host; the next session's registry bootstrap restores M and E from those images ('MlR.', 'ElR.'); the SCPU window's backed-up words (the clock signature 0x00, the B store 0x08..0x3c, which the native power-off saves and the bootstrap restores when its check takes them, 'BlR.', src/lab/menu.mjs B_WORDS) and the sub-CPU's memory S-SCPUDEV keeps (its RTC: the host's local time, read once at the session's start, plus the offset the camera's own clock setting left, advancing with lab time in the session; and its backup registers) come back too, and the window clock starts at that date, so the start shows no date prompt (instead of S-SETSAVE). A session is then a function of that state, that one clock read and its inputs: session.json records both per session (src/lab/nvramdoc.mjs), and --replay starts from them in memory",
+  "H-STOREINIT": "(OM_EMU_SETTINGS_CHAIN=0, or a body whose image holds no settings init chain src/fw/facts.mjs settingsChain reads; elsewhere the chain runs whole, natively, in its place: docs/hle-gaps/4.6.md 4.6.9) the property store's module init (E143 0x503ee2d6, the sixth call of the settings init chain 0x503dae30, which the boot runs between the registry bootstrap and the settings-DB init; the body's read by src/fw/facts.mjs propStore) natively at the store init, between the two: it keeps the data pointers of the mode store's three objects (the banks, the recalled rows, the working copy), which a mode change stages the settings from; the chain's other inits do not run",
+  "H-SCPUSTART": "the firmware's PER_SCPU started natively at the store init (act_tsk of its static task, as the boot chain would long before; its entry allowed) with the sub-CPU's model at the far end of its link: the task pulses the reset pin, waits for pin 102, sends 0x85 {2} and takes its reply natively; checked: the task waiting, the gate open, that one frame (docs/hle-gaps/4.7.md 4.7.1)",
+  "S-SIO2": "PER_SIO's channel API for the one channel PER_SCPU opens (channel 2 on E143; PER_SIO's registers, init and interrupt handlers are not modelled): open calls the opener's callback, a full-duplex transfer hands its bytes to the sub-CPU's model and writes its answer to the rx buffer, and its end is delivered at the MN's next idle point in interrupt context, the rx callback with the descriptor and then the tx callback, as the driver's interrupt calls them; another channel's calls run natively as before (the EVF panel's channel 0), another kind of transfer on PER_SCPU's stops the session",
+  "S-SCPUDEV": "the sub-CPU at the far end of the link (src/lab/scpudev.mjs; docs/om1-scpu-spec.md 3): its ready line (pin 102), message line (the window's port 3, dropped while a message of its own waits for the MN's poll [2, 0x8f], whose reply carries it), SPI slave and command manager from its firmware's code: the 10-byte receive, the power-on gate (only 0x85 and 0x02 before 0x85 {2}; anything else stops the session, as it stops the sub-CPU), replies [length, command, data] padded to 4, long writes and reads in chunks. Its handlers: 0x85 (the reply its handler builds; the gate opens at the release), the date (0x01 sets the RTC and its valid flag, backup register 1, for status 0, clears the flag otherwise; 0x81 answers the RTC, advancing with lab time (from the host's clock at the session's start under S-NVRAM), or 2019-01-01 with status 10501 while the flag is clear), the backup words 0x06 / 0x86 (0 on a blank camera), the port scan 0x88 ({result, not busy}: bit 0 PC13, bit 1 PC5: PC5 low; PC13 high by default, no USB cable (usb_idle out, the default under every camapp on E143 since docs/hle-gaps/4.3.md 4.3.28 and on E146 and E147 since docs/hle-gaps/4.7.md 4.7.23, which UI_IN's own init reads into the producer group, E143's group 4), low with the cable in (usb_idle in); the read enables the scan's report, a later change of PC13 is posted as the message 0x08), the GIO read 0x82 of those two ports, the power manager's 0x12 {5}, answered with the message 0x12 {5}, and, on E143 and E146 (the sub-CPU image its handler is read from), its 0x14, the notice of its two battery slots (body and PBH: inserted, recommend), a write taken with no answer, the slots' bytes kept as the sub-CPU keeps them (a frame that changes an inserted byte while the PBH's is 1 stops the session: what the sub-CPU then does depends on flags of its own that are not modelled; docs/hle-gaps/4.7.md 4.7.6), and the battery check's 0x11 {0, 0, kind, 0} for kinds 0..2, answered at once with the message its battery task posts when the body's pack does not answer, as on the lab board: 0x11 of 57 bytes {0, 0, kind, 1, 0x33, 1, 51 zero bytes} (kinds 3 and 4 and slot 1, the PBH's, stop the session; docs/hle-gaps/4.7.md 4.7.19); 0x85's releases set its power state (steady, bkground, pwr_save, standby, hibernation) and, for a power-off, drop its messages, stop the link as the sub-CPU leaves steady (pin 102 low) and stop the session at the next request (the wake is not modelled). Any other command stops the session naming it",
+  "H-UIINSCAN": "(a body whose UI_IN has the request, fact scpu.port_scan, and no H-UIININIT: the mutant no-uiininit; on E143, E146 and E147 the module init makes the request itself) UI_IN's module init's port scan (0x5005d36a, not run with the init) natively at play bring-up: the request 0x88 over the link, the reply's bit 0 to group 4's switch 0x0400 through the group-4 producer; checked: one 0x88 frame, not busy, no errlog, group 4 still the idle image (docs/hle-gaps/4.7.md 4.7.1)",
+  "A-SCPUSRC-1": "(E147, whose sub-CPU image the lab has not read: src/fw/models.mjs scpu_sources) the MN's power-source notice 0x14 {0, inserted 0, inserted 1, recommend 0, recommend 1}, which TAKE's native route brings at S1 (docs/hle-gaps/4.1.md 4.1.34), is taken as E143's sub-CPU takes it (docs/hle-gaps/4.7.md 4.7.6: a write, no answer, the two bytes a slot kept; the PBH's inserted byte at 1 with a change stops the session): the MN's sender waits for the write's end only (X: the session runs on), and what E147's sub-CPU does with it is not read",
+  "A-SCPUDEV-1": "the sub-CPU acts only at the MN's idle points, one action (a level change, or the handling of one event) per step and in zero lab time; a transfer's end is delivered first. The real sub-CPU answers within microseconds while PER_SCPU arms each wait before it blocks, so only the order is modelled",
+  "A-LINKPINS-1": "pin 102's GIO interrupt is level-sensitive: type 0 its high level, type 1 its low level; a status bit stays set while its level holds, and a write clears only bits whose level has gone (PER_SCPU's callbacks disable the interrupt first, and the sub-CPU raises and drops the pin back to back, D)",
+  "S-SCPUBOARD": "(OM_EMU_SCPU=native: the sub-CPU's own firmware on the STM32L4 machine in S-SCPUDEV's place, src/lab/scpum4.mjs) the sub-CPU's board: nothing attached but the MN's link (no battery pack answers on USART1 / USART2, no I2C device acknowledges: the chargers, the PBH IO expander, the USB PD controller; every ADC channel reads 0; LSE present, HSE absent; the hardware-phase straps on their pull-ups, phase 7) and the port scan's inputs PC13 and PC5 at S-SCPUDEV's levels (PC5 low; PC13 high in a session started with no USB cable, usb_idle out, the default of E143, E146 and E147, low with usb_idle in): PC13 low keeps UI_IN's switch 0x0400 at the idle image's state and selects bkground at a power-off, where its pull-up would take the sub-CPU into standby 3 s after reset. What the camera's board answers is ?",
+  "A-SCPUM4-1": "(OM_EMU_SCPU=native) the sub-CPU's time runs in step with lab time: before it takes an input of the MN's (a pin, a transfer) it runs up to the lab time of that input, and at the MN's idle points up to the lab's now; each input also opens an answer window of 50 ms of its own time (0.5 s after its power-on or reset) in which it runs on at the idle points while lab time stands still, stopping at each change of its link lines, which reach the MN one per idle point (A-SCPUDEV-1's order); a transfer's bytes pass its SPI2 at the link's clock, eight bit times of its own each, in zero lab time. The windows let it boot and answer while the MN waits on it in zero lab time and stay short of its command manager's 1000-tick monitor",
+  "A-SCPUM4-2": "(OM_EMU_SCPU=native) a link line the sub-CPU does not drive (its pin not an output, an open-drain 1, the reset held) reads as S-SCPUDEV's lines while its reset is held: pin 102 low, the message line high; what the board makes of a released pin is ?",
+  "A-SCPUM4-3": "(OM_EMU_SCPU=native) MN pin 107 high holds the sub-CPU's NRST low, S-SCPUDEV's polarity: a pin reset of the STM32L4 that keeps its backup domain (the RTC, the backup registers) and its SRAM; the sub-CPU is powered on at the link's start with a blank backup domain (the camera's has run since its battery went in, ?)",
+  "S-MOVRATE": "(a body whose movie record time divides by the movie info's frame rate without a test: E118, X) the MN103's DIVU by 0, whose quotient the manual leaves undefined (emu/FIDELITY-NOTES.md 3.2): the rate is the movie recorder's set-up's, which runs on CPU 2 at a movie take's start or a movie's playback, so it is 0 on the camera too until then (docs/model-survey.md finding 59). While it is 0 the divide is not executed, its quotient taken as 0, and the record time runs on natively and fills its block; the quotient goes only to the block's +20, which two of the query's seven callers read, neither met in the lab's start. What the camera's quotient is, ?",
+  "S-LONGTIMER": "the system timer module's long timers (1000 ms and more, set through api_system.c 0x5041fd71 / 0x5041fd0d by the HLS timer service): when one is due in lab time the module's event 0x03010000 | number is published, as the module would",
+  "S-BOOTDONE": "the HLS components' boot completion: the camera base (Cab_CameraBase) and the still-shooting category wait in their state 3 for event 415, which the application's HighLevel init sends as TRA 415 through the transaction exec (X), and S-TRAACK answers at the exec; S-BOOTDONE dispatches 415 to each waiting there, and 420 (the shooting mode) to the camera base waiting in its state 11, so the shoot mode, the category and Cmp_ShootingComponent are created and run on the OXF main thread (HIGHLEVEL_MAIN, started by S-CAMAPP). The component's sub-CPU status read (0x5012b8b7) returns 0. Not installed under control camapp 3, where the transaction path runs natively and the application's own TRA 415 and the mode change's 420 bring the camera base to its state 13 and the category to its state 11 (X)",
+  "S-HISTEND": "(control camapp 3) the VSC histogram's end in DISPLAY cmd 15's wait: the shooting component starts the VSC's histogram on the TFT channel (0x501e14a4: INTEN1 bit 8, HIST1 = 1; X), a run every 50 ms, each ended by the VSC model (A-VSCHIST-1), its interrupt taken natively and its done callback (0x501d71e1) run by task 16 (X). DISPLAY cmd 15 (0x501d709f), which the menu sends inside a display run, waits up to 50 ms for the flag only that callback sets (D); in a display run lab time stands still, so the lab clock runs a frame at a time to the run's end (at most two frames) and the wait then runs natively and returns E_OK (X). The camera's DISPLAY task waits the same time for the same end (I)",
+  "A-VSCHIST-1": "(control camapp 3) a run of the VSC's histogram unit, started by a write of HIST1 bit 0 (D: 0x501e14a4 writes HIST1 = 1 for every run), measures the frame that begins at the channel's next boundary and ends at the boundary after it, where INTST1 bit 8 is set and, with INTEN1 bit 8, raises the channel's IRQ; a run is one-shot. The firmware waits for the run's registers to latch before it starts one (0x501d6e17..a2, D), so a whole latched frame is the earliest the run can cover (I); the unit's real time per run is not known (?), and the lab's pace depends on it (a run every 50 ms of lab time, X). The run's bins are counted at that end, from the bank latched for the frame and the source plane's rows as memory holds them then (A-VSCHIST-4)",
+  "A-VSCHIST-2": "(control camapp 3) a run of the VSC's histogram unit whose source plane (the IMG plane HIST2[17:16] names: the set-up 0x501e127f stores there the index of the IMG plane whose DMA address is the request's, else 0, and the live start passes no address, so the field is 0, IMG1, D) had its DMAEN bit clear in the bank latched for the frame it measured has no source, and its bins read 0. Here the firmware discards what it read: the written DMAEN bit 5 (IMG1) clear and HIST2[17:16] 0 at the read (the firmware's test, 0x501e1462, also takes 3, which the set-up does not write, D; the model refuses it), after which 0x501d70e6 overwrites the bins with 0 and puts 64 in bin 5 (0x501d712d..0x501d7154, D), so the value read does not matter. What the unit gives without a source is ? (A-VSCHIST-5 where the firmware keeps it)",
+  "A-VSCHIST-3": "(control camapp 3) the VSC histogram unit's registers HIST1, HISTAREA1-3, HIST2 and HIST3, written in the forms of their only writers (the set-up 0x501e127f, 0x501e1488 and the start 0x501e14a4; no other store names their addresses and no call of the generic writer 0x501e2ce6 passes their indices, D), leave the TFT's composite unchanged (src/dev/vsccompose.mjs histForm; A13 otherwise refuses them, FEATURE_UNOBSERVED): the unit is a measurement the CPU reads back (the bins at +0x4000, 0x501e150e) and the histogram the camera shows is drawn by CPU 2's OSD_DRAW_CPU2 into a GUI layer from them (D, X: docs/hle-gaps/4.6.md 4.6.2); that the unit adds nothing to the output is I (a photo of the panel with a run on settles it). Forms: HIST1 0 or 1; HIST2 bit 20 with the bin count's code, the clip and scale bits, a source plane 0..2 and the component [25:24] (0x501e1488's field: 0 from the live start, the playback kind - 1 = 0..3 from 0x501d6fd8, D), bits 12 and 31..26 clear; HIST3 any; HISTAREA1 / HISTAREA2 a non-empty area inside the window; HISTAREA3 HISTAREA2's y. Any other value stays FEATURE_UNOBSERVED (docs/hle-gaps/4.2.md 4.2.4)",
+  "A-EVFLEVEL-1": "(control camapp 3) the EVF's OSD planes at a level of the EVF level table 0x602ae4b4 below 128 (PLANC 2 x 126 .. 38; the application's EVF open sets 101, the table's +-0 entry, through DISPLAY cmd 7, and the menu's dim 89, entry 9, through DISPLAY cmd 30): the VSC shows the planes' palette colours scaled toward black by level / 128, each pixel still blended by its own weight. The level's only writers are the EVF's brightness path (the table trades a rising panel byte against a falling level; the TFT's brightness sets a backlight and no level, D); that the level is the OSD's own brightness rather than its opacity, which DISPLAY cmd 5 and 6's name for the IMG field (a transmittance) would suggest, is I: a photo of the EVF over a known live view settles it (docs/hle-gaps/4.3.md 4.3.29). Any other level, plane or channel stays PLANC_UNOBSERVED",
+  "A-VSCHIST-4": "(control camapp 3) what the VSC's histogram unit counts, which no code says: the pixels of its source plane (HIST2[17:16]) as the plane's resizer puts them on the output, inside the area HISTAREA1 / HISTAREA2 give in output coordinates (D: the set-up adds the window's origin, 0x501e1379..f6, and the scale the start path programs divides by the area's size in those pixels, 0x501d6d24..4b), a pixel of value v in bin v * count >> 8 of the 32, 64 or 128 bins HIST2[1:0] codes (D for the codes, 0x501e12b1..cb; I for 32 at code 0: the count of every request that gives it, X), each bin count * HIST3[15:0] >> 17 with HIST2 bit 8 (D: the firmware writes HIST3[15:0] = 2 s, s = N << 16 / (width * height), at most 8190, N 1024 for the live view's full area, 128 for its spot area and half the request's word in playback, so the bins sum to about N; I: the unit's arithmetic) and clipped to HIST3[31:16] with bit 4. Sampled as the lab's compositor samples the plane (src/dev/vsccompose.mjs histMeasure), at the run's end (A-VSCHIST-1). A plane the compositor does not draw as YC 4:2:2, an area not inside the plane or a register outside its writers' form leaves the bins unknown: a read of them is the model's error HIST_UNMODELLED and a bus error (docs/hle-gaps/4.2.md 4.2.7)",
+  "A-VSCHIST-5": "(control camapp 3) the bins of a run of the VSC's histogram unit without a source (A-VSCHIST-2) read 0 where the firmware keeps them too: the plane's DMAEN bit was clear in the frame measured and is set in the written bank at the read (X: the live view coming on between the two, one run at S-SCENE's start). What the unit gives without a source is ?, and the camera would show that for one histogram (I)",
+  "A-VSCHIST-6": "(control camapp 3) the component the VSC's histogram unit counts, HIST2[25:24] (0x501e1488, D): 0 the pixel's Y; 1, 2 and 3 its R, G and B, as the firmware names the four runs of playback's histogram (CapPlh::execute 0x50be03c2: the starts of kinds 1..4 with the logs Disp_Start_Histogram_Calculation Y / R / G / B err, D). The unit's conversion from the plane's YCbCr is ? (no constant for it in the VSC's code): the lab takes A9's, the inverse full-range BT.601 its PNG uses (src/dev/vsccompose.mjs histComponent, I)",
+  "H-IMGPROINIT": "(control camapp 3) the image library's init 0x5046d7ab, which USTART2's stage calls (0x501e91d8) and the lab does not run, in part, natively at the application's start: its IRQ attach 0x5048c3a0 (the library's 14 IRQs, each attached on CPUs 0..3 and disabled there, IRQ 300 with the imgpro unit's handler 0x5048bfe3 at level 4 among them), its request ids' bitmap clear 0x5048ba3a and, of the units' init 0x50481211, only the imgpro unit 0x9c600000's own init 0x5050a6b2 (S-IMGPRO). The rest of 0x50481211 (the units at 0x9c200000 and the others, which the lab does not model) and 0x5048d57f do not run. Without the attach a request's go (0x5050a8ba) enables IRQ 300 at level 0 and the unit's end is never taken: the request's wait runs out after 1000 ms and the kind's end runs anyway (X; docs/hle-gaps/4.3.md 4.3.1)",
+  "S-STAGE9": "(control camapp 3) the image's stage 9 readied: bit 8 of the stages' ready word (src/fw/facts.mjs bootState) set at the application's start, as the boot's per-segment step 0x50024eda would set it after the segment's read; the lab's image holds every stage's code (as for S-BOOTSTAGE) and module 9 has no static constructors (0x501e6102, D). The menu's image player (CapImg_ImagePlayer 0x50bad41b -> api_play 0x504067b9 -> the play buffer's 0x50a6c59b, command 0x300) waits for it in 2 ms sleeps (0x50024de8(9)); without it the OXF main thread slept there for good and the menu stayed at ID_ST_MENU_ENTRY (X; docs/hle-gaps/4.3.md 4.3.1)",
+  "S-IMGPRO": "the imgpro unit at 0x9c600000, the image library's unit 7 (src/dev/imgpro.mjs, board imgpro; docs/om1-imgpro-spec.md): its registers as storage (the power, control and parameter words its driver 0x5050a6b2..0x5050b547 names as operands; any other address a bus error, kind 6's parameter blocks, which its set-up 0x5050b328 writes through a base register, among them), the status write 1 to clear, IRQ 300 high while its end bit and the enable are set, a run started by +0x00c then +0x018 written 1 while powered up. Of the runs only kind 14's fills are computed (op 3: mode 4 the linear fill, mode 5 the rectangle fill, from the address, pitch, sizes and 32-bit value the set-up 0x5050b118 writes, and only when no other parameter word was written since the last start; how the unit reads these words is I, and the value is taken as a little-endian word at 4-byte aligned addresses, I) and their bytes written to the bus's memory; every other operation (kind 13's copies, kind 16, kind 17's scaler, which writes no +0x380, kind 6, whose op 3 writes +0x380..+0x3ac whole), a fill whose value's phase off a 4-byte boundary would matter and a read of kind 16's result are refused (a bus error). Only control camapp 3 reaches it: the menu's fill of the through image's bank (900 x 600 pixels, 0x800b800b, X; docs/hle-gaps/4.3.md 4.3.1)",
+  "A-IMGPRO-1": "(with S-IMGPRO) a run of the imgpro unit writes its bytes and raises its end 1 ms of lab time after its start (I: the unit's time is not known; the request's wait allows 1000 ms, 0x5049362a, so only the lab's pace depends on it)",
+  "S-PLAYFACE": "(E146, E147: OK in single playback under camapp 3) the play module's face detection on the picture (play_mdet_dl_detect_face, E146 0x518c8b00) is MDET's request of kind 9, posted to CPU 3 (fn E146 0x50818609, E147 0x508208de, with MDET's slot) after the memory program's 640 x 426 picture of the image format 3079; the caller waits without a timeout for bit 0x80 of a CPU 0 flag (E146 the halfword 0x600431da, E147 0x6004314c), which CPU 3's MDET_DL_REQ sets after its run (E146 0x50819517: the network's mode 6, the YC offer's run, the flag at 0x508195de). The lab runs no MDET on these bodies: S-PLAYFACE takes the post off the ring, clears the slot's mark as fn does and sets that bit (src/lab/camapp.mjs play_face; docs/hle-gaps/4.3.md 4.3.42). With CPU 3 native the post reaches core 3, where fn runs natively; at fn's queueing body (E146 0x50818690, E147 0x50820961) a kind 9 is not queued for MDET_DL_REQ (not started on these bodies) and fn's own call of MDET's flag setter is made with MDET_DL_REQ's kind-9 end (the caller's CPU 0 flag, bit 0x80), so core 3 sets it natively and fn clears the slot's mark and returns (play_face_native; docs/hle-gaps/4.1.md 4.1.35)",
+  "A-PLAYFACE-1": "(with S-PLAYFACE) the face detection finds no face: no detection runs, so MDET's results stay as the boot left them; the play module's face getters are not called in the lab's wizard session (X); that the camera finds none in the lab's pictures is I",
+  "S-CPU3": "(--cpu3 stand-in, or a body without CPU 3 in the lab) the posts to CPU 3 through ring [3][0] are taken off the ring in order and acknowledged, each by its function: DISP_FRAME's remote calls of 0x5002587a (each setting bits of DISP_FRAME's flag), after each step, S-DISPFRAME then running one turn of DISP_FRAME for their bits; on E143 MDET's post, at once at its poster's return, and LAF's event setters, the EMS2 clear and PDT's and TRC's dispatches (src/fw/models.mjs mdet.events, mdet.posts; the dispatches with the core register at 3), each run in interrupt context, S-MDETDL then running CPU 3's tasks (mdet.mjs); a CPU 0 wait for LAF's answer (mdet_laf_end's on the flag 0x600430c4's id) is preceded by this service, the waiting call's stack kept (nested); a post of any other function stops the session; the lab has no CPU 3",
+  "S-RELSEQ": "the modules' notifications of a release as the callbacks the HLS shooting reactive posts for them (0x50af4451, CBC_SHOOTING_COMMON), while the application's shooting service runs (from startShootingService 0x50ae1124 to endShootingService 0x50ad7e8a; in playback S1 only takes the application back to shooting): S1 down -> START_FOCUS, END_FOCUS (OK, or NG when S-SCENE's live view has nothing focusable under its AF point), on E143, E146 and E147 (the test's ids read on each, docs/hle-gaps/4.1.md 4.1.24) only where the focus mode runs an AF at S1, as the sequence parts' own test before evTraResShtStartFocus decides (0x50ccef3c: the property MODE_FOCUS 0, S-AF, with MODE_HALF_RELEASE_AF_SAF 1, or 2, C-AF, with MODE_HALF_RELEASE_AF_CAF 1; in MF neither callback is posted and S-SCENE's lens stays where it is; D, and X: control camapp 3's sequence builds no START_FOCUS in MF); S2 down -> START_SHOOTING_PICTURE, START_EXPOSE, END_EXPOSE after the shutter time in use, END_SHOOTING_PICTURE, START_RECVIEW, END_RECVIEW 500 ms later, then START_THROUGH_IMAGE_PROCESS (the through image's restart, on which the GUIs of the E118 family, E142, E140, E130, E133, E145, E129 and E132 leave the rec view's display); the application's RECORDING_MOVIE function starts a recording (READY_MOVIE, START_SHOOTING_MOVIE, START_RECORDING_MOVIE, UPDATE_SHOOTING_TIME every second) or ends it (STOP_SHOOTING_MOVIE, END_RECORDING_MOVIE); meanwhile the shooting phase query 0x50ab57e9 answers the movie phases of the shooting component's sequence (113 ready, 114 ready finish, 115 recording, 117 end), so getMovieState is 1 and the GUI lays out its REC mark. The callbacks due at one lab time (END_EXPOSE and END_SHOOTING_PICTURE) are posted together before the application runs, as the modules' notifications would reach its queue while it works (E145's application defers an event until END_SHOOTING_PICTURE, X). The order follows the callbacks' names (I). No image is developed: S-RECVIEW shows the capture's frame. Under control camapp 3 with S-TAKEPIC (opt-in) an S2 whose take-picture request S-TAKEPIC holds posts none of S2's callbacks: the native sequence posts its own (docs/hle-gaps/4.1.md 4.1.17); since 2026-12-02 (4.1.18) an S1 whose take-ready S-TAKERDY finishes there posts neither START_FOCUS nor END_FOCUS: S-AFRESULT publishes TAKE_FOCUS's AF result and the native sequence posts both itself; since 2026-12-03 (4.1.21) S-RELSEQ is retired on that route altogether: an S1 with no take-ready in its step and an S2 with no take-picture request post nothing (the sequence made no take request, so no module notifies anything), and a movie there is an error (the components' movie route is not modelled), and the player does not list it. It remains the whole release under control camapp 1 (the default on every body but E143; E143's with --camapp 1; every one of its 16 callbacks is in the application's translation table 0x613062e0 with a GUI event, X) and under control camapp 3 without S-TAKEPIC (a test's control). Since 2026-12-03 control camapp 3 with S-TAKEPIC is E143's default session, so on E143 S-RELSEQ is retired on the default path (docs/hle-gaps/4.3.md 4.3.30)",
+  "S-SHUTTERSND": "(a host that plays sound: the players' pages) the mechanical shutter's sound at each release S-RELSEQ makes, synthesized (src/lab/shuttersnd.mjs: seeded noise through decaying resonators, no audio asset): an open click at START_EXPOSE and a close click with the charge motor at END_EXPOSE, the shutter time in use later (S-SCENE's, else 1/125 s), sent to the page over the lab's audio output (src/lab/audio.mjs, GET /api/audio) and played with WebAudio once a key or a click has started it. On the camera that sound is the mechanism's own, not the firmware's: the stock firmware plays nothing at a release and the electronic shutter is silent (I: the patch tool om-c, on the same base images, has to add both a call of the sound engine's play method before the capture's begin and the sound; in the lab's S2, where S-RELSEQ stands in for the release and that capture begin does not run, the play method is not called, X of the lab only); which drive settings select the electronic shutter is not decoded (?), so every release sounds as the mechanical shutter. Nothing about the clicks is measured from a camera (I)",
+};
+
+export class CamApp {
+  constructor(session) {
+    this.s = session;
+    this.acks = answerQueue(); // module requests waiting for their reply (stamped: take.mjs answerQueue)
+    this.delivered = 0;        // the replies and timed posts delivered so far (pump, tick): tick's H-CHAINREST runs after some
+    this.modpost_taken = 0;    // S-MODPOST: the posts taken so far (the player lists the stand-in once one was),
+    this.modpost_left = new Map();  // queue -> [{what, from, task, step}] of the direct posts left in it
+    // S-TAKERDY: on (control camapp 3 on a body whose TAKE protocol the rule reads, E143, E146 and E147, without the
+    // TAKE probe, whose TAKE_MAIN answers itself; a test's control sets it false before the first take request); the
+    // take-ready events posted so far (the player lists the stand-in once one was); the take-picture requests taken
+    // and not answered [lab ns, token]
+    this.take_requests = takeRequests();
+    this.takerdy_on = !!this.take_requests && !!session.opts.camapp_components && !!session.opts.camapp_native_tra
+      && (session.opts.take ?? 'stand-in') === 'stand-in';
+    // the TAKE probe's native route (--take native, E143; take.mjs, docs/hle-gaps/4.1.md 4.1.28): TAKE_MAIN answers the
+    // take-ready and its stop itself, S-TAKEPIC holds the take-picture request before TAKE_MAIN (take_native_post)
+    this.take_native = (session.opts.take ?? 'stand-in') === 'native' && !!this.take_requests
+      && !!session.opts.camapp_components && !!session.opts.camapp_native_tra;
+    this.takerdy_events = 0;
+    this.takerdy_takes = [];
+    // S-TAKEPIC (opt-in, with S-TAKERDY): the take-picture request held for its reply {q, w, id, used} (id the shot the
+    // packet names; used once H-SHOTALLOC took it for the lab's picture), and the replies sent so far
+    this.takepic_on = (this.takerdy_on || this.take_native) && !!session.opts.camapp_take_reply;
+    this.thr_takeover_set = false;   // S-THRTAKEOVER on S-TAKEPIC's route (install)
+    this.takepic_held = null;
+    this.takepic_replies = 0;
+    // S-TAKEPIC's native route (a release whose take-picture request is held at S2): the lab ns of the capture's end
+    // (null: none due); S-TAKECMPL: TAKE's take-complete events posted so far
+    this.takepic_due = null;
+    this.takecmpl_events = 0;
+    // S-TAKEFREE: the shots whose picture S-TAKEPIC recorded and answered and whose take-free event is still to come,
+    // and the events published so far
+    this.takepic_shots = new Set();
+    this.takefree_events = 0;
+    // S-RECVIEW on S-TAKEPIC's native route: a release went that route and its rec view has not ended (takepic_route);
+    // the sequence's rec view callback still to take up after its run (recview_due: true for REQUEST_DISPLAY_RECVIEW,
+    // false for END_RECVIEW, null none); the frame held (recview_native) and the holds so far
+    this.takepic_route = false;
+    this.recview_due = null;
+    this.recview_native = false;
+    this.recview_native_holds = 0;
+    // S-AFRESULT (with S-TAKEPIC, E143): TAKE_FOCUS's AF result events published so far, and the result of the one
+    // in the current key step ({ok}; null: none), on which S-RELSEQ leaves S1 to the native sequence
+    this.afresult_events = 0;
+    this.afresult_step = null;
+    // S-AFRESULT's AF state (AF_STATE_GET's comment, E143 with UI_OUT running): installed; whether an in-focus result
+    // holds (from its publish to S1 up), and the getter's answers given so far
+    this.afstate = false;
+    this.afstate_focus = false;
+    this.afstate_answers = 0;
+    this.dispsync = new Set(); // S-DISPSYNC: the device codes with a synced display request waiting
+    this.dispsync_released = 0; // S-DISPSYNC: the releases so far (the player lists the stand-in once one ran)
+    this.log = [];             // [kind, detail] of every stand-in action, the session's record
+    this.reactive = null;
+    this.timed = [];           // [due lab ns, CBS name, param] posts
+    this.in_recview = false;   // S-RELSEQ: START_RECVIEW posted and END_RECVIEW not yet (play.mjs live_switch)
+    this.long_timers = new Map();   // S-LONGTIMER: timer number -> due lab ns
+    this.movie_rate_answered = 0;   // S-MOVRATE: the record time's calls answered while the frame rate is 0
+    this.funcs = [];           // function direct ids the application started in the step
+    this.recording = null;     // the lab ns a recording started, or null
+    this.movie_phase = null;   // S-RELSEQ: the shooting phase the phase query answers during a movie, or null
+    this.card_used_ms = 0;     // S-CARD: the recordings' time so far, off the movie time left
+    this.card_shots = CARD_SHOTS;   // S-CARD: the card's shots before any image (bin/modelcheck.mjs's count probe sets it)
+    this.images = [];          // S-CARD: the pictures taken, { folder, number, release, ... }: the lab's record of each
+    this.play_list = [];       // S-PLAYSEQ: the card's pictures at the play start, { folder, number }
+    this.release = 0;          // S-CARD: the releases (S2 down while shooting) so far; views: release -> S-SCENE's view
+    this.views = new Map();    // of its capture; view_release: the release whose view S-SCENE gives next
+    this.view_release = null;
+    this.play_pending = [];    // S-PLAYSEQ: play requests to finish after the step
+    this.play_cur = null;      // S-PLAYCOMP: the index of the image shown (in play_list)
+    this.play_exec = null;     // S-PLAYSEQ: the play request whose transaction runs next
+    this.erased = 0;           // H-OBJDEL: the pictures erased
+    this.tra_deleted = 0;      // S-TRAACK: the requests deleted after their exec
+    this.outdev = null;        // S-OUTDEV (install, its rule): TRA 588 requests to take after the step
+    this.outdev_done = [];     // S-OUTDEV: [device, second, CapIod's state after the event]
+    this.hdmi_aud = null;      // S-HDMIAUD (install): the replies kept for the read, reply queue -> message
+    this.hdmi_aud_answered = 0;   // S-HDMIAUD: the reply reads answered
+    this.calib_answered = 0;   // A-HDMICAL: the predicate's reads of the calibration word answered
+    this.outdev_prop = undefined;   // S-OUTDEV: the output-device property CapIod writes in the event (null: none yet)
+    this.prop_follow = false;       // control camapp 3: S-PROP follows the property's writes (install; set below)
+    this.aflock = false;       // S-AFLOCK: installed (E143 with UI_OUT running); af_stage: null, 'ready' (S1 down),
+    this.af_stage = null;      // 'focus' (the AF lock holds); aflock_fed: the END_FOCUS(OK)s fed so far (the player
+    this.aflock_fed = 0;       // lists the stand-in once one was); 'finish': READY_FINISH with no AF (HALF_AF)
+    this.standby_answers = 0;  // S-SEQSTANDBY: the gate's queries answered 101 so far
+    this.s1_af = null;         // S-RELSEQ: whether the release's S1 held ran an AF (HALF_AF); null with none held
+    this.components = !!session.opts.camapp_components;   // S-BOOTDONE / S-CPU3: the HLS components run (control camapp 2)
+    // control camapp 3: the components with the transaction path native (TRAACK_KEPT); tra_native: [id, caller, the
+    // exec's result or null where its return was not observed] of each transaction handed to the exec
+    this.native_tra = this.components && !!session.opts.camapp_native_tra;
+    this.prop_follow = this.native_tra;
+    this.tra_native = [];
+    this.tra_returns = new Map();
+    this.posting_cbs = false;  // true while S-RELSEQ / S-AFLOCK is calling SHOOT_POST itself
+    this.native_cbs = [];      // camapp 3: [cbsId, param] posted natively through SHOOT_POST (capped at TRA_NATIVE_LOG)
+    this.native_cbs_step = new Set();   // camapp 3: CBS ids posted natively since the last key() step
+    this.native_shot_started = false;   // camapp 3: native sequence posted START_SHOOTING_PICTURE and not yet END_SHOOTING_PICTURE
+    this.hist_ends = 0;        // S-HISTEND: DISPLAY cmd 15's histogram waits the lab clock ran to the run's end
+    this.hist_waited = [];     // camapp 3: [d0, lab ns] where each of cmd 15's histogram waits returned
+    this.imgpro_inited = false; // camapp 3: H-IMGPROINIT and S-STAGE9 done
+    this.media = null;         // S-MDACTRL / S-MEDIA (media.mjs): with the file system native
+    // subject.mjs: subject detection's frames, on a body that gives its facts (models.mjs subject): S-SUBJECT's writes
+    // where MDET_DL does not run natively, else the setting, the live condition and the placement S-TAKEMDET and S-DML use
+    this.subject = MODEL_INFO.subject ? new SubjectFrames(session, this, MODEL_INFO.subject, (mode) => this.frame_mode(mode), FRAME_MODE_AF) : null;
+    // S-TAKEMDET / S-MDETDL / S-LEARNDATA (mdet.mjs): CPU 3's MDET_DL natively with S-DML, on a body that gives its
+    // facts (models.mjs mdet) and the subject ones; df_bits: DISP_FRAME's bits a nested drain left (S-CPU3)
+    this.mdet = MODEL_INFO.mdet && this.subject ? new MdetDl(session, this, MODEL_INFO.mdet) : null;
+    this.take_mode = null;     // S-TAKEFRAME: the frame mode last set
+    this.df_bits = 0;
+    this.take = null;          // the TAKE probe (take.mjs, --take probe): TAKE_FUNC and TAKE_FUNC_CP natively
+    // the play module natively (playmod.mjs: the Player's camapp_play_native, under control camapp 3 only)
+    this.play_native = this.native_tra && !!session.opts.camapp_play_native ? new PlayModule(session, this) : null;
+    this.shoot_mode = false;   // S-BOOTDONE: 420 sent
+    this.boot_finished = false; // S-BOOTDONE: the category left its state 3
+    this.started = false;
+    this.expose_deferred = false;   // S-EXPOSE: the start's step ended before the shooting screen (pump)
+    this.shooting = false;     // S-RELSEQ: the shooting service runs
+    // S-SHUTTERSND (shuttersnd.mjs): the mechanical shutter's sound at each release, where the host plays sound
+    this.shutter_sound = session.audio ? new ShutterSound(session.audio, () => session.audio_hw?.drain()) : null;
+  }
+  // S-CAMAPP: run inside the session's step 'camapp start'.
+  start() {
+    const s = this.s, lab = s.lab;
+    for (const e of CA_TASK_ENTRIES) lab.lt.allow.add(e);
+    // a ported model's: every module-9 read of its build (fact app.module9_readers, src/fw/facts.mjs); E143's: those
+    // its application reaches (CA_MODULE9_READERS)
+    for (const r of [...CA_MODULE9_READERS, ...fact('app.module9_readers', [])]) lab.takeover_allowed.add(r);
+    if (this.native_tra) for (const r of CMP_MODULE9_READERS) lab.takeover_allowed.add(r);
+    if (this.native_tra && s.native_boot_through) for (const r of CMP_MODULE9_READERS_KIND0) lab.takeover_allowed.add(r);
+    lab.prop_sites.push(CA_PROP_SITE);
+    this.install();
+    if (this.native_tra) this.imgpro_init();                                       // H-IMGPROINIT, S-STAGE9
+    // S-CARD: the slots' HLS mount states, 8 for both: the media manager's start leaves an empty second slot's at 8
+    // too, its mount process ended (X under control camapp 3, docs/hle-gaps/4.8.md 4.8.12)
+    for (const a of CARD_STATE) lab.sim.write(a, pack('<I', CARD_MOUNTED));       // S-CARD
+    // S-CARD: the media status (NOT_PRESENT where the first slot is empty at the start, storage.mjs; media.mjs)
+    lab.sim.write(CARD_STATUS, pack('<I', s.storage && !s.storage.card.present ? MEDIA_NOT_PRESENT : CARD_STATUS_OK));
+    // S-CARD: the second slot's media status on dual-slot bodies where no media manager runs (camapp 1 / 2);
+    // under control camapp 3 the firmware's own media manager writes it (docs/hle-gaps/4.8.md 4.8.3)
+    if (s.storage?.second && !this.native_tra) {
+      this.card_status(slotMediaStatus(!!s.storage.second.card?.present, s.storage.second.mounted), 1);
+    }
+    this.media?.flags();                                                            // and the media flags (media.mjs)
+    if (!s.storage) lab.sim.write(CARD_DETECT.table, pack('<H', CARD_INSERTED));    // natively: the DCF card-in (storage.mjs)
+    if (this.slens()) {                                                             // S-LENS
+      lab.sim.write(LENS_ATTACHED, Uint8Array.of(1));
+      lab.sim.write(LENS_READY, Uint8Array.of(1));
+    }
+    const rv = fact('recview', RECVIEW_E143);                                       // S-RVSTANDBY
+    if (rv) lab.sim.write(rv.word, pack('<I', rv.standby));                         // (null: no rec view word read, facts.mjs)
+    // S-DISPFRAME, where the port places DISP_FRAME's start and loop (the E118 family's three cores run no CPU 3 task
+    // and the port places only some of them, X; whether and where it draws its AF frames is ?)
+    if (this.s.cpu3) this.dispframe_native();                                      // --cpu3 native: on core 3
+    else if (DF_FUNCTIONS.every((a) => !isUnmapped(a))) this.dispframe_start();
+    if (this.slens()) this.lens_mount();                                            // S-LENS
+    if (LENS_FOCAL?.zoom) lab.sim.write(LENS_FOCAL.zoom.word, Uint8Array.of(1));    // S-ZOOMNO
+    // the event broker's init before the HighLevel steps, as the boot runs them: its wrapper is called from a start
+    // task that runs before the one that creates and inits the HighLevel object (E143: USRSTART2, then USRSTART4 at
+    // 0x501e9dbc / 0x501e9dd1, with all of USRSTART3 between; the 18 other bodies' images hold the three calls after
+    // boot marks of the same start functions, 2 or 3 and then 4: docs/hle-gaps/4.6.md 4.6.3). Until 2026-11-11 the lab
+    // ran it after them, and its clear undid the one broker state the HighLevel init sets, the flag byte the broker's
+    // publish path tests (4.6.3: the default sessions differ only in instruction counts, X)
+    lab.call(BROKER_INIT, null, null, null, 2000000);
+    s.settle('S-CAMAPP broker');
+    lab.call(HL_CREATE, null, null, null, 2000000);
+    // camapp 3: the OXF main thread runs before HL_INIT, whose TRA 415 waits in the receiver for its answer
+    // (TRAACK_KEPT's comment)
+    if (this.native_tra) this.highlevel_main();
+    lab.call(HL_INIT, null, null, null, 2000000);
+    s.settle('S-CAMAPP HighLevel');
+    this.boot_done();                                                               // S-BOOTDONE: the camera base's 415
+    if (this.components && !this.native_tra) {
+      this.highlevel_main();
+      this.boot_done();
+    }
+    this.take?.bring_up();                                                          // H-TAKEINIT (take.mjs)
+    const tid = [...lab.nk.tasks()].filter(([, [e]]) => e === CA_MAIN).map(([t]) => t);
+    if (tid.length !== 1) throw new FirmwareError(`S-CAMAPP: static tasks with entry ${h8(CA_MAIN)}: ${tid}`);
+    const [rc] = lab.nk.svc('act_tsk', { d0: tid[0] });
+    if (rc !== 0) throw new FirmwareError(`S-CAMAPP: act_tsk(${tid[0]}) = ${rc}`);
+    s.settle('S-CAMAPP CA_MAIN');
+    this.play_native?.start();                                                      // H-PLAYSTART (playmod.mjs)
+    lab.gui_await();                                                                // H-GUIBYAPP
+    this.pump();
+    this.frame_mode(FRAME_MODE_AF);                                                 // S-TAKEFRAME
+    this.started = true;
+    this.expose_deferred = this.expose() === null;                                  // S-EXPOSE (or at the screen, pump)
+  }
+  // camapp 3: H-IMGPROINIT (the image library's init in part) and S-STAGE9 (the image's stage 9 readied); see
+  // IMGPRO_IRQ_ATTACH's comment
+  imgpro_init() {
+    const lab = this.s.lab, unit = lab.sim.m.devices.imgpro;
+    if (!unit) throw new FirmwareError('H-IMGPROINIT: the board has no imgpro unit (src/fw/board.mjs imgpro)');
+    for (const fn of [IMGPRO_IRQ_ATTACH, IMGPRO_IDS_CLEAR, IMGPRO_UNIT_INIT]) lab.call(fn, null, null, null, 200000);
+    if (unit.powered || unit.runs) throw new FirmwareError(`H-IMGPROINIT: the unit's init left it ${unit.powered ? 'powered' : 'with a run'}`);
+    const at = bootFacts().stage + ((STAGE_PLAY - 1) >> 3), bit = 1 << ((STAGE_PLAY - 1) & 7), b = lab.sim.read(at, 1)[0];
+    if (b & bit) throw new FirmwareError(`S-STAGE9: the stage word ${h8(bootFacts().stage)} has stage ${STAGE_PLAY}'s bit before the start`);
+    lab.sim.write(at, Uint8Array.of(b | bit));
+    this.imgpro_inited = true;
+    this.log.push(['imgpro', `the library's IRQs attached, the unit's init run; stage ${STAGE_PLAY} readied`]);
+  }
+  // S-CAMAPP: act_tsk of the OXF main thread (task 57, HIGHLEVEL_MAIN), then a settle
+  highlevel_main() {
+    const s = this.s, lab = s.lab;
+    const hl = [...lab.nk.tasks()].filter(([, [e]]) => e === HL_MAIN).map(([t]) => t);
+    if (hl.length !== 1) throw new FirmwareError(`S-CAMAPP: static tasks with entry ${h8(HL_MAIN)}: ${hl}`);
+    const [hrc] = lab.nk.svc('act_tsk', { d0: hl[0] });
+    if (hrc !== 0) throw new FirmwareError(`S-CAMAPP: act_tsk(${hl[0]}) = ${hrc}`);
+    s.settle('S-CAMAPP HIGHLEVEL_MAIN');
+  }
+  // S-LENS applies on a body with a lens mount whose lens does not run natively (play.mjs lens, lens.mjs)
+  slens() { return LENS_MOUNT && !this.s.lens; }
+  // S-LENS: the 12-40 mounted (see S-LENS above)
+  lens_mount() {
+    const lab = this.s.lab, sim = lab.sim;
+    const u16 = (v) => pack('<H', v & 0xFFFF);
+    sim.write(LENS_VALID, Uint8Array.of(1));
+    const record = lensStatic();
+    sim.write(LENS_RECORD, pack('<I', record));
+    sim.write(LENS_STATE, pack('<I', 0x8000));                    // L_STATUS_M
+    sim.write(LENS_STATE + 12, u16(LENS_AP[0]));                  // L_APACTnow
+    sim.write(LENS_STATE + 14, u16(LENS_AP[0]));                  // L_APACTnow(infinity)
+    sim.write(LENS_CHARACTER + 4, Uint8Array.from(LENS_ID));      // L_ID[]
+    sim.write(LENS_CHARACTER + 10, Uint8Array.from(LENS_NAME, (c) => c.charCodeAt(0)));   // L_NAME[]
+    sim.write(LENS_CHARACTER + 42, Uint8Array.of(LENS_ZOOM.length));                     // L_ZMENCdiv: the zoom entries
+    sim.write(LENS_CHARACTER + 48, u16(LENS_ZOOM[0]));            // L_FLwide
+    sim.write(LENS_CHARACTER + 50, u16(LENS_ZOOM.at(-1)));        // L_FLtele
+    const entry = (at, fl) => { sim.write(at, u16(fl)); for (let k = 0; k < 4; k++) sim.write(at + 2 + 2 * k, u16(LENS_AP[k % 2])); };
+    entry(LENS_ZOOM_ENTRY, LENS_ZOOM[0]);                         // L_FLenc, L_APmin, L_APmax, L_APACTmin, L_APACTmax
+    lab.call(LENS_COMMIT_STATE, null, null, null, 200000);
+    lab.call(LENS_COMMIT_CHARACTER, null, null, null, 200000);
+    const table = lensZoomTable();
+    LENS_ZOOM.forEach((fl, i) => { if (i) entry(record + table + 16 * i, fl); });
+    this.zoom = 0;
+    for (const f of LENS_DERIVE) lab.call(f, null, null, null, 200000);
+  }
+  // S-CARD: the lens's focal length in mm now (a capture's): the native lens's zoom (lens.mjs), S-LENS's zoom step, or
+  // on a body with a built-in lens what the getter its EXIF set calls answers, run natively (LENS_FOCAL: hundredths of
+  // a mm; the wide end's 4.5 mm on the three, X, the lab moving no zoom); null where neither is (none of the 19)
+  lens_focal() {
+    if (this.s.lens) return this.s.lens.mcu.focal();
+    if (this.slens()) return LENS_ZOOM[this.zoom];
+    if (!LENS_FOCAL) return null;
+    return (this.s.lab.call(LENS_FOCAL.getter, null, null, null, 2000000).d0 >>> 0) / 100;
+  }
+  // S-CARD: the camera's clock now (a capture's) as its own read gives it (CLOCK_READ, run natively): {date: [year,
+  // month, day, hour, minute, second], status}, or null on a build where the read is not placed
+  clock() {
+    if (isUnmapped(CLOCK_READ)) return null;
+    const lab = this.s.lab, rec = lab.alloc(new Uint8Array(CLOCK_RECORD), 4);
+    lab.call(CLOCK_READ, { a0: rec }, null, null, 2000000);
+    const b = lab.sim.read(rec, CLOCK_RECORD);
+    return { date: [b[0] | b[1] << 8, b[2], b[3], b[4], b[5], b[6]], status: b[CLOCK_STATUS] | b[CLOCK_STATUS + 1] << 8 };
+  }
+  // S-LENS: the zoom step nearest focal_mm (L_ZMENC), committed, and the driver's current focal length again
+  lens_zoom(focal_mm) {
+    const lab = this.s.lab;
+    if (this.s.lens) { this.s.lens.zoom(focal_mm); return; }        // the native lens: its zoom ring (lens.mjs)
+    if (!LENS_MOUNT) return;
+    let z = 0;
+    LENS_ZOOM.forEach((fl, i) => { if (Math.abs(fl - focal_mm) < Math.abs(LENS_ZOOM[z] - focal_mm)) z = i; });
+    if (z === this.zoom) return;
+    lab.sim.write(LENS_STATE + 4, Uint8Array.of(z));
+    lab.call(LENS_COMMIT_STATE, null, null, null, 200000);
+    lab.call(LENS_FOCAL_NOW, null, null, null, 200000);
+    this.zoom = z;
+  }
+  // S-EXPOSE: the camera's exposure plan for the scene's brightness; null before the application has started or off
+  // the shooting screen (the last plan stays)
+  expose() {
+    const s = this.s, lab = s.lab;
+    if (!this.started || lab.state() !== STATE_SHOOTING) return this.plan ?? null;
+    const sc = s.scene ?? SC.defaultScene();
+    this.lens_zoom(sc.lens.focal_mm);
+    const bv = Math.round((sc.ev - 5) * 256);
+    for (const id of BV_OBJECTS) lab.call(PROP_SET, { d0: id, d1: 0, a0: 0, a1: bv & 0xFFFF }, null, null, 2000000);
+    lab.call(EXPOSE_CALC, { d0: 0 }, null, null, 20000000);
+    s.settle('S-EXPOSE');
+    const at = (k) => { const v = lab.sim.read(AE_PLAN + PLAN[k], 2); return ((v[0] | v[1] << 8) << 16) >> 16; };
+    const tv = at('tv'), av = at('av'), sv = at('sv');
+    this.expose_deferred = false;
+    this.plan = { bv, tv, av, sv, shutter_s: 2 ** (-tv / 256), aperture: 2 ** (av / 512), iso: 3.125 * 2 ** (sv / 256) };
+    if (s.scene) { s.scene.exposure.camera = { shutter_s: this.plan.shutter_s, aperture: this.plan.aperture, iso: this.plan.iso }; SC.touchScene(s.scene); }
+    return this.plan;
+  }
+  // S-DISPFRAME: DISP_FRAME's start on the lab CPU and the TFT channel's face-plane colours (see DF_COLOUR_INIT)
+  dispframe_start() {
+    const s = this.s, lab = s.lab;
+    lab.assume('A19', true, [EVF_CHANNEL, TFT_CHANNEL]);
+    lab.wrap(K_CFLUSH, (prev) => (h, r) => (disasm(r.mdr) === DF_FLUSH_RETURN ? h.finish(r) : prev(h, r)), 'K-CFLUSH');
+    lab.wrap(OLYTASS, (prev) => (h, r) => (DF_SWAP_SLEEPS.has(disasm(r.mdr)) ? lab._sleep(h, r) : prev(h, r)), 'S-DISPFRAME (swap wait)');
+    lab.call(DF_COLOUR_INIT, null, null, null, 2000000);
+    for (const [id, at] of DF_SETTINGS) lab.sim.write(at, pack('<I', lab.call(PROP_DATA, { d0: id }, null, null, 5000000).a0 >>> 0));
+    this.face_colours();
+    s.settle('S-DISPFRAME start');
+    this.df_state = 0;
+  }
+  // the TFT and EVF channels' eight face-plane colours from DISP_FRAME's colour table (see DF_COLOUR_INIT) and the TFT
+  // frame-state byte (S-DISPFRAME's start; H-DFCOLOURS with --cpu3 native)
+  face_colours() {
+    const lab = this.s.lab;
+    const rgb = lab.alloc(new Uint8Array(8), 4), word = lab.alloc(new Uint8Array(4), 4);
+    for (let i = 0; i < FACE_COLOURS; i++) {
+      lab.call(DF_COLOUR, { d0: i, a0: rgb, a1: rgb + 1, d1: rgb + 2 }, null, null, 200000);
+      const [R, G, B] = lab.sim.read(rgb, 3);
+      const cr = ((((R << 15) - G * 27440 - B * 5328) >> 16) + 128) & 0xFF;      // 0x501db1c8..0x501db22b
+      const cb = (((-11056 * R - 21712 * G + (B << 15)) >> 16) + 128) & 0xFF, y = ((19595 * R + 38470 * G + 7471 * B) >> 16) & 0xFF;
+      lab.sim.write(word, pack('<I', (cr << 16) | (cb << 8) | y));
+      for (const ch of [EVF_CHANNEL, TFT_CHANNEL]) lab.call(FACE_COLOUR_SET, { d0: ch, d1: i, a0: word }, null, null, 200000);
+    }
+    lab.sim.write(TFT_FRAME_STATE, Uint8Array.of(0));
+  }
+  // --cpu3 native (cpu3.mjs): DISP_FRAME started on core 3 as USTART5 starts it (H-CPU3TASKS), which runs its own start
+  // (the frame colour table, the settings objects' data pointers) and then waits on its flag; the posts to it go to core
+  // 3 natively. H-DFCOLOURS: the TFT and EVF channels' face-plane colours from that table, as S-DISPFRAME's start sets
+  // them (the channel setup's conversion, 0x501db1b4, which the lab's TFT bring-up ran on a table not yet filled), and
+  // the TFT frame-state byte as S-DISPFRAME's, under the A19 opt-in. K-CFLUSH3 answers DISP_FRAME's flushes on core 3,
+  // and its swap waits (0x5100d398..) sleep on core 3's own tick
+  dispframe_native() {
+    const s = this.s, lab = s.lab;
+    lab.assume('A19', true, [EVF_CHANNEL, TFT_CHANNEL]);
+    s.cpu3.start_disp_frame();
+    this.face_colours();
+    s.settle('H-DFCOLOURS');
+    if (PLAY_FACE) this.play_face_native();                                         // S-PLAYFACE on core 3
+  }
+  // S-PLAYFACE's core-3 form (E146, E147 with CPU 3 native; PLAY_FACE above): MDET's fn runs natively on core 3 up to
+  // its queueing body; for a kind 9 there the request is not queued for MDET_DL_REQ (MDET's tasks are not started on
+  // these bodies, which run no MDET in the lab) and fn's own call of MDET's flag setter is made with MDET_DL_REQ's
+  // kind-9 end instead (the caller's CPU 0 flag, bit 0x80, its log line): core 3 sets it natively, from fn's interrupt
+  // context, as MDET_DL_REQ would at the end of its run (A-PLAYFACE-1: no detection run, no face found); fn then
+  // clears the slot's mark and returns natively. Other kinds run on (they would wait for an MDET_DL_REQ that is not
+  // started, as before)
+  play_face_native() {
+    const s = this.s, lab = s.lab, c3 = s.cpu3, P = PLAY_FACE;
+    const at = lab.sim.read(runtime(P.set_call), 7);
+    if (at[0] !== 0xDD) throw new FirmwareError(`S-PLAYFACE: ${h8(P.set_call)} is not fn's call of MDET's flag setter`);
+    c3.add_stops([[runtime(P.queue), 'S-PLAYFACE', (api) => {
+      const R = api.R, slot = R[6] >>> 0;                                          // a2: fn's slot
+      if (api.read(slot, 1)[0] !== PLAY_FACE_KIND) return 'step';
+      const [lo, hi] = api.read(P.flag, 2), flag = lo | (hi << 8);
+      R[0] = (flag << 16) >> 16; R[1] = P.bit; R[4] = P.done_log;
+      R[9] = runtime(P.set_call) | 0;
+      this.play_faces = (this.play_faces ?? 0) + 1;
+      this.log.push(['cpu3', `S-PLAYFACE: MDET's face detection (kind 9, slot ${h8(slot)}) answered on core 3 on flag ${flag} bit ${h8(P.bit)} through fn's setter call, no detection run`]);
+      return 'go';
+    }]]);
+  }
+  // One turn of DISP_FRAME's loop for the flag bits a2 (0x5100d0a5..0x5100d150), its calls native.
+  dispframe_turn(a2) {
+    const s = this.s, lab = s.lab, pend0 = lab.sim.read(DF_PENDING, 1)[0];
+    let d1 = lab.sim.read(DF_MODE, 1)[0];
+    if (a2 === 0x80) {
+      if ((pend0 & 0x4F) && (d1 & 0x4F)) {
+        if (!(~d1 & pend0 & 0x4F)) return;
+        a2 &= ~0x80; d1 &= pend0;
+      }
+    } else if (a2 & 0x80) { d1 &= pend0; a2 &= ~0x80; }
+    const pend = d1 & ~((lab.sim.u32(DF_MASK & ~3) >>> 16) >>> 8) & 0xFF;
+    lab.sim.write(DF_PENDING, Uint8Array.of(pend));
+    const st = lab.call(DF_STATE, null, null, null, 5000000).d0 & 0xFF;
+    if (this.df_state !== st && this.df_state) lab.call(DF_ERASE, { d0: this.df_state }, null, null, 20000000);
+    this.df_state = st;
+    if (!(pend & 0x4F)) lab.call(DF_ERASE, { d0: st }, null, null, 20000000);
+    else lab.call(DF_DRAW, { d0: st, d1: a2 }, null, null, 20000000);
+    s.settle('S-DISPFRAME');
+    this.log.push(['dispframe', `flag ${h8(a2)} pending ${h8(pend)} state ${st}`]);
+  }
+  // S-TAKEFRAME: the frame display mode the TAKE module sets (0x500256d9), S-SUBJECT's too (its subject bit). A build
+  // with no frame plane of this form (fact frame_plane null, src/fw/models.mjs: the E118 family's) is given none
+  frame_mode(mode) {
+    const s = this.s;
+    this.take_mode = mode;
+    if (isUnmapped(FRAME_MODE_SET) && fact('frame_plane', null) === null) {
+      this.log.push(['takeframe', `none: the build has no frame plane of E143's form (mode ${mode})`]);
+      return;
+    }
+    s.lab.call(FRAME_MODE_SET, { d0: mode }, null, null, 2000000);
+    s.settle('S-TAKEFRAME');
+    this.drain_cpu3();
+  }
+  // S-TAKEFRAME's subject bit where MDET_DL runs natively (mdet.mjs S-TAKEMDET calls it at each tick): on while MDET
+  // is started and the live scene is shown, as TAKE's live-view request adds its request 1 (I: its conditions, spec
+  // U10), so that MDET's UP_FACE posts reach DISP_FRAME (0x50025747 acts only with the bit, D); off otherwise, the
+  // frames going with it
+  take_subject_frames(on) {
+    const want = FRAME_MODE_AF | (on ? FRAME_MODE_SUBJECT : 0);
+    if (want !== this.take_mode) this.frame_mode(want);
+  }
+  // S-AFOSD: the AF module's OSD upload of the indicator and frames (cx, cy, w, h each). A build whose frame plane has
+  // no AF upload (fact frame_plane, its mode-3 upload null: E145, src/fw/facts.mjs framePlane), or that has no frame
+  // plane of this form (frame_plane null), is given none
+  af_upload(indicator, frames) {
+    const s = this.s, lab = s.lab;
+    if (isUnmapped(AF_UPLOAD) && (fact('frame_plane', null)?.uploads[2] ?? null) === null) {
+      this.log.push(['afosd', `none: the frame plane has no AF upload (indicator ${indicator}, ${frames.length} frame(s))`]);
+      return;
+    }
+    const buf = lab.alloc(pack('<' + 'H'.repeat(4 * Math.max(1, frames.length)), ...(frames.length ? frames.flat() : [0, 0, 0, 0])), 4);
+    lab.call(AF_UPLOAD, { d0: indicator, d1: frames.length, a0: buf }, null, null, 2000000);
+    s.settle('S-AFOSD');
+    this.log.push(['afosd', `indicator ${indicator}, ${frames.length} frame(s)`]);
+    this.drain_cpu3();
+  }
+  // S-AFLOCK (TAKE_STATUS_SET's comment): 'ready' at S1 down, before START_FOCUS; 'focus' at END_FOCUS(OK), before
+  // its post (the take capability's notifyAFOK comes with the AF module's result, before the application's
+  // callback, I); 'finish' where S1 runs no AF (HALF_AF's comment): READY_FINISH's bit with no isFocus;
+  // 'release' at S1 up. The take status through its own setter and clear, natively; the AF lock's
+  // callback CBS_AF_LOCK (CBS_AF_LOCK's comment) posted after END_FOCUS(OK) with 1 (af_lock_post) and at the release
+  // of a lock with 0, while the shooting service runs
+  af_lock(stage) {
+    if (!this.aflock || (stage === 'release' && this.af_stage === null)) return;
+    const lab = this.s.lab;
+    if (stage === 'release') {
+      if (this.af_stage === 'focus' && this.shooting) this.af_lock_post(0);
+      lab.call(TAKE_STATUS_CLEAR, { d0: SEQ_READY | SEQ_READY_FINISH }, null, null, 200000);
+      lab.sim.write(TAKE_IS_FOCUS, pack('<I', 0));
+      this.af_stage = null;
+    } else {
+      lab.call(TAKE_STATUS_SET, { d0: stage === 'ready' ? SEQ_READY : SEQ_READY_FINISH }, null, null, 200000);
+      if (stage === 'focus') { lab.sim.write(TAKE_IS_FOCUS, pack('<I', 1)); this.aflock_fed += 1; }
+      this.af_stage = stage;
+    }
+    const word0 = lab.call(TAKE_STATUS_GET, { d0: 0 }, null, null, 200000).d0;
+    this.log.push(['aflock', `${stage}: take status word 0 ${h8(word0)}, isFocus ${lab.sim.u32(TAKE_IS_FOCUS)}, the AF indicator ${this.af_stage === 'focus' ? AF_INDICATOR_FOCUS : 'native'}`]);
+  }
+  // S-AFLOCK: CBS_AF_LOCK(locked) through S-RELSEQ's post (the shooting reactive's own, as its "haL" case posts it)
+  af_lock_post(locked) {
+    const lab = this.s.lab;
+    this.log.push(['cbs', `AF_LOCK(${locked})`]);
+    this.posting_cbs = true;
+    try { lab.call(SHOOT_POST, { a0: this.find_reactive(), d0: CBS_AF_LOCK, d1: locked }, null, null, 50000000); }
+    finally { this.posting_cbs = false; }
+    this.s.settle('S-AFLOCK AF_LOCK');
+  }
+  // S-TAKERDY (TAKERDY_E143's comment): a request the API sender posts to S-MODACK's queue q, w its four words;
+  // returns null (S-MODACK's status alone; 'other-kind' logged), 'take' (taken, recorded, no reply) or, for the
+  // take-ready, the event that follows the caller's reply in pump: {to, msg}, to the queue the packet names now,
+  // as TAKE_MAIN reads it on taking the request (0x503c275c)
+  take_ready(q, w) {
+    if (!this.takerdy_on) return null;
+    const lab = this.s.lab, T = TAKERDY_E143, tr = this.take_requests, queues = apiQueues();
+    if (!tr || queues[T.queue] !== q) return null;
+    const kind = (w[2] >>> 0) === T.ready ? lab.sim.u32((w[3] >>> 0) + tr.kind_at) >>> 0 : 0;
+    const rule = take_ready_rule(q, w[2] >>> 0, kind, queues, tr), what = `${this.queue_name(q)} cmd ${w[2]} [${w.map(h8).join(' ')}]`;
+    // S-AFRESULT (with S-TAKEPIC): TAKE_FOCUS's AF result goes before the take-ready event (pump decides it)
+    if (rule === 'ready') return { to: lab.sim.u32((w[3] >>> 0) + tr.queue_at) >>> 0, msg: [0, tr.event, 0], ...(this.takepic_on && afResult() ? { af: true } : {}) };
+    if (rule === 'take') {
+      this.takerdy_takes.push([lab.lab_time(), w[1] >>> 0]);
+      if (this.takepic_on) { this.takepic_hold(q, w, what); return rule; }       // S-TAKEPIC: held for the picture
+      this.log.push(['takerdy', `${what} (take picture): taken, not answered: TAKE's capture is not modelled`]);
+      return rule;
+    }
+    if (rule === 'other-kind') {
+      this.log.push(['takerdy', `${what} of kind ${h8(kind)}: not the take-ready S-TAKERDY knows, S-MODACK's status alone`]);
+    }
+    return null;
+  }
+  // S-TAKEPIC: the take-picture request (q its queue, w its four words) held for the lab's picture of the shot its
+  // packet names; native: the still states' (take_native_post), the request not held but its shot noted
+  takepic_hold(q, w, what, native = false) {
+    const lab = this.s.lab;
+    if (this.takepic_held) throw new FirmwareError(`S-TAKEPIC: ${what} while the take-picture request of token ${h8(this.takepic_held.w[1])} is still ${this.takepic_held.native ? 'open' : 'held'}`);
+    const id = lab.sim.u32(w[3] >>> 0) & 0xFFFF, tc = takeComplete();
+    this.takepic_held = { q, w: [...w], id, used: false, ...(native && { native: true }) };
+    if (tc && !native) this.takepic_held.to = lab.sim.u32((w[3] >>> 0) + tc.queue_at) >>> 0;   // S-TAKECMPL's queue
+    this.log.push(['takerdy', native ? `${what} (take picture): to TAKE_MAIN natively; the application's shot ${id} noted for the lab's picture at StlTake's capture (S-TAKEPIC)` : `${what} (take picture): held for the lab's picture of the application's shot ${id} (S-TAKEPIC)`]);
+  }
+  // S-TAKEPIC on the native route (--take native; docs/hle-gaps/4.1.md 4.1.28): the API sender's post (OlyQeWr's r) to
+  // TAKE_EXEC, whose reader TAKE_MAIN runs natively; the take-picture request (take_ready_rule's 'take', command 11) is
+  // taken off before TAKE_MAIN and held as on S-TAKERDY's route: TAKE_MAIN stays in RdyTrig2Wait, the state its still
+  // states' StlEnd2 leaves to where no request is queued (0x503b41fd..0x503b420e), and takes the stop (command 7) there
+  // natively. True when taken. TAKE_MAIN's still states (RdyFcsTake to StlEnd2) wait on what the lab does not run:
+  // TAKE_EXPOSE 0x600's EXP frame state, cam.c's capture request 7 and its events, STB_SEQ, whose init writes the
+  // mechanism unit 0x9b900000 (4.1.28)
+  take_native_post(r, q) {
+    const lab = this.s.lab, T = TAKERDY_E143, tr = this.take_requests, queues = apiQueues();
+    if (!this.take_native || !this.takepic_on || queues[T.queue] !== q) return false;
+    const p = lab.sim.u32(r.a0 >>> 0) >>> 0, w = [0, 1, 2, 3].map((k) => lab.sim.u32(p + 4 * k) >>> 0);
+    if (take_ready_rule(q, w[2], 0, queues, tr) !== 'take') return false;
+    this.takerdy_takes.push([lab.lab_time(), w[1]]);
+    const what = `${this.queue_name(q)} cmd ${w[2]} [${w.map(h8).join(' ')}]`;
+    // the still states (take.mjs, docs/hle-gaps/4.1.md 4.1.33; take_still): command 11 goes to TAKE_MAIN natively;
+    // S-TAKEPIC keeps the packet's shot for the picture of StlTake's capture (takepic_still_capture), and TAKE_MAIN
+    // replies and posts the take-complete event itself
+    if (this.take?.still) { this.takepic_hold(q, w, what, true); return false; }
+    this.takepic_hold(q, w, what);
+    return true;
+  }
+  // S-TAKEPIC at StlTake (take.mjs still_request): TAKE_MAIN's capture request 7; the lab's capture of the shot noted at
+  // command 11 starts (its end: takepic_capture)
+  takepic_still_capture() {
+    const held = this.takepic_held;
+    if (!held?.native || held.captured || this.takepic_due !== null) throw new FirmwareError(`S-TAKEPIC: StlTake's capture request with ${held ? `the shot ${held.id} ${held.captured ? 'captured' : 'held'}${held.native ? '' : ' (not the still states\')'}` : 'no take-picture request noted'}${this.takepic_due !== null ? ', a capture still due' : ''}`);
+    this.takepic_start('StlTake\'s capture request 7: S-TAKEPIC\'s capture starts (TAKE_MAIN\'s still states)');
+  }
+  // S-TAKERDY's synchronous take-ready (TAKERDY_E143's command 2, E143): a synchronous send to S-MODACK's queue q of
+  // command d1 with the packet a0; returns the event that follows S-MODACK's E_OK in pump ({to, msg}) or null
+  take_ready_sync(q, command, packet) {
+    const T = TAKERDY_E143, tr = this.take_requests;
+    if (!this.takerdy_on || T.prepare === null || command !== T.prepare || apiQueues()[T.queue] !== q || !packet) return null;
+    if (this.s.opts.mutant === 'takerdy-no-prepare') return null;                 // (test_moviedial.mjs's control)
+    const lab = this.s.lab, kind = lab.sim.u32(packet + tr.kind_at) >>> 0;
+    if (kind !== T.ready_kind) {
+      this.log.push(['takerdy', `${this.queue_name(q)} sync cmd ${command} of kind ${h8(kind)}: not the take-ready S-TAKERDY knows, S-MODACK's E_OK alone`]);
+      return null;
+    }
+    return { to: lab.sim.u32(packet + tr.queue_at) >>> 0, msg: [0, tr.event, 0] };
+  }
+  // S-TAKEPIC: the shot id of the held take-picture request for H-SHOTALLOC (rec.mjs shot_alloc), marked used; null
+  // with none held (or the stand-in off)
+  takepic_shot() {
+    const held = this.takepic_held;
+    if (!held || held.used) return null;
+    held.used = true;
+    return held.id;
+  }
+  // S-TAKEPIC: TAKE_MAIN's reply to the held request once its shot's picture is recorded (S-MODACK's reply form
+  // {0, token, packet}, 0x50399c4f's: the status, the request's token and parameter, to its reply queue)
+  takepic_reply() {
+    const held = this.takepic_held;
+    if (!held?.used) return;
+    this.takepic_held = null;
+    this.takepic_replies += 1;
+    this.log.push(['takerdy', `${this.queue_name(held.q)} cmd ${held.w[2]} token ${h8(held.w[1])}: TAKE_MAIN's reply after the picture of shot ${held.id} (S-TAKEPIC)`]);
+    this.takepic_shots?.add(held.id);                                              // S-TAKEFREE's shot
+    // S-TAKECMPL: StlEnd2's take-complete event after the reply, to the queue the packet named when the request was
+    // taken (held.to; Standby's command 11 keeps it, 0x503b790c)
+    const tc = takeComplete();
+    this.acks.push(tc && held.to !== undefined ? { q: held.q, w: held.w, then: { to: held.to, msg: [0, tc.event, 0], kind: 'complete' } } : { q: held.q, w: held.w });
+    this.pump();
+  }
+  // S-TAKEFREE (TAKEFREE_E143's comment): for a request the API sender posts to S-MODACK's queue q (w its four words),
+  // the shot whose take-free event REC_IMAGE would publish for it, {shot}, published before S-MODACK's reply (pump):
+  // the application's still record request (REC_EXEC_MAIN command 16) whose parameter block names at +8 a shot that
+  // S-TAKEPIC recorded and answered, with +86 (the packet's +220) not 0. Else null (logged where the request is the
+  // still record request)
+  take_free(q, w, queues = apiQueues()) {
+    const F = takeFree();
+    if (!this.takepic_on || !F || queues[F.queue] !== q || (w[2] >>> 0) !== F.command) return null;
+    const sim = this.s.lab.sim, p = w[3] >>> 0, shot = sim.u32(p + F.handle_at) >>> 0, b = sim.read(p + F.flag_at, 2), flag = b[0] | b[1] << 8;
+    const what = `${this.queue_name(q)} cmd ${w[2]} token ${h8(w[1])} (shot ${shot}, +${F.flag_at} ${flag})`;
+    if (!this.takepic_shots.has(shot)) { this.log.push(['takefree', `${what}: not a shot S-TAKEPIC recorded, no take-free event`]); return null; }
+    if (flag === 0) { this.log.push(['takefree', `${what}: REC_IMAGE publishes no take-free event for a packet whose +220 is 0`]); return null; }
+    this.takepic_shots.delete(shot);
+    return { shot };
+  }
+  // S-RELSEQ / S-AFRESULT: whether the AF finds focus now: not where S-SCENE's live view has nothing focusable under
+  // its AF point
+  focus_ok() {
+    const sc = this.s.scene;
+    return !(sc !== null && sc.liveview && SC.focusAt(sc, this.s.lab.lab_time() / 1e9) === null);
+  }
+  // S-AFRESULT (AFRESULT_E143's comment): TAKE_FOCUS's AF result for the take-ready S-TAKERDY finishes, published
+  // through the system's publish as 0x509ad97d publishes it, where S1 runs an AF: where the sequence posted START_FOCUS
+  // in the step, which its READY entry sends only where its own focus-mode test answers 1 (0x50c88324 -> 0x50ca8b44,
+  // HALF_AF's comment), as RELEASE_READY_START asks the AF library only then (4.1.8; D on E143, E146 and E147, where
+  // the test is HALF_AF's with the body's ids, docs/hle-gaps/4.1.md 4.1.21, 4.1.24; X: their sessions start in MF and
+  // post no START_FOCUS); in focus by S-SCENE's live view, as S-RELSEQ's
+  // END_FOCUS was. The sequence then posts END_FOCUS itself, and S-RELSEQ leaves S1's focus callbacks to it (key())
+  af_result() {
+    const af = afResult(), lab = this.s.lab;
+    if (!af || !this.native_cbs_step.has(CBS.START_FOCUS)) { this.log.push(['afresult', 'the take-ready with no START_FOCUS from the sequence in the step (its focus-mode test: no half-press AF): no AF result']); return; }
+    const ok = this.focus_ok();
+    this.afresult_events += 1;
+    this.afresult_step = { ok };
+    this.afstate_focus = this.afstate && ok;                                       // the AF state: before the publish
+    this.log.push(['afresult', `TAKE_FOCUS's AF result ${h8(ok ? af.ok : af.ng)} (${ok ? 'in focus' : 'not in focus'})`]);
+    lab.call(af.publish, { d0: ok ? af.ok : af.ng, d1: 0 }, null, null, 50000000);
+    this.s.settle('S-AFRESULT event');
+  }
+  // S-MODPOST: a post to one of S-MODACK's queues that does not come through the API sender (MODPOST_E143's comment;
+  // docs/hle-gaps/4.1.md 4.1.11). Taken (true) where MODPOST_E143 lists it; any other goes to the kernel's queue as before,
+  // which no task reads, recorded by queue so that the blocked-send guard names it once the queue fills
+  modpost(r, q) {
+    const lab = this.s.lab, ra = disasm(r.mdr), [p, n] = unpack('<II', lab.sim.read(r.a0 >>> 0, 8));
+    const words = n === 16 ? [0, 1, 2, 3].map((k) => lab.sim.u32(p + 4 * k) >>> 0) : null;
+    const what = `${this.queue_name(q)} ${words ? `cmd ${words[2]} [${words.map(h8).join(' ')}]` : `${n}-byte message`}`;
+    const e = modpost_entry(q, ra, words);
+    if (e) {
+      this.modpost_taken += 1;
+      this.log.push(['modpost', `${what} from ${where(r.mdr)}: taken as ${e[4]} would take it (${e[3]}; no reply queue)`]);
+      return true;
+    }
+    const task = lab.nk && typeof lab._tsnd_task === 'function' ? lab._tsnd_task() : null;   // the posting task
+    if (!this.modpost_left.has(q)) this.modpost_left.set(q, []);
+    this.modpost_left.get(q).push({ what, from: h8(ra), task, step: lab.step_tag });
+    this.log.push(['modpost', `${what} from ${where(r.mdr)} in task ${task}: left in the queue, not a post S-MODPOST takes`]);
+    return false;
+  }
+  // the direct posts to queue q S-MODPOST passed on to the kernel (the one a full queue blocks among them), for the
+  // blocked-send guard's report (play.mjs check_sends)
+  modpost_note(q) {
+    const left = this.modpost_left.get(q);
+    if (!left?.length) return '';
+    const by = new Map();
+    for (const x of left) { const k = `${x.what} from ${x.from} in task ${x.task}`; by.set(k, (by.get(k) ?? 0) + 1); }
+    return ` [S-MODPOST passed on ${left.length} direct posts to it: ${[...by].map(([k, c]) => `${c} x ${k}`).join('; ')}]`;
+  }
+  // a module queue's name: the API target table's (apiQueues), PC_PD_CMD_EXEC or a body's modack_queues name
+  queue_name(q) {
+    const named = Object.entries(apiQueues()).find(([, id]) => id === q)?.[0]
+      ?? (q === pcPdQueue() ? PC_PD_NAME : (MODEL_INFO.modack_queues ?? []).find(([id]) => id === q)?.[1]);
+    return named ? `${named} (${q})` : `queue ${q}`;
+  }
+  // S-HDMIAUD: installed with --hdmi on where AUD_MAIN does not run (no audio hardware): the driver's request is
+  // taken from the queue it would wait in for good, and its reply kept for the driver's read, which it answers
+  // (the read of an empty queue passes on to the kernel). Where the port does not place the three sites, or their
+  // bytes are not the calls of OlyQeWr and OlyQeRd, nothing is installed and the open blocks at the read as before
+  hdmi_aud_install() {
+    const lab = this.s.lab, sites = [...HDMI_AUD_POSTS.keys(), HDMI_AUD_READ];
+    if (sites.some((a) => isUnmapped(a))) return;
+    const callOf = (at) => { const b = lab.sim.read(runtime(at), 7); return b[0] === 0xdd ? (at + unpack('<i', b.subarray(1, 5))[0]) >>> 0 : null; };
+    const bad = [...[...HDMI_AUD_POSTS.keys()].map((ret) => [ret - 7, OLYQEWR]), [HDMI_AUD_READ, OLYQERD]].find(([at, to]) => callOf(at) !== to);
+    if (bad) throw new FirmwareError(`S-HDMIAUD: ${h8(bad[0])} is not a call of ${h8(bad[1])}`);
+    this.hdmi_aud = new Map();
+    lab.hook(HDMI_AUD_READ, (h, r) => {
+      const q = r.d0 & 0xFFFF, msg = this.hdmi_aud.get(q);
+      if (!msg) { lab.passthrough(r); return; }
+      const [buf, n] = unpack('<II', lab.sim.read(r.a0 >>> 0, 8));
+      if (n !== HDMI_AUD_REPLY) throw new FirmwareError(`S-HDMIAUD: the reply's read from ${where(r.pc)} takes ${n} bytes, not ${HDMI_AUD_REPLY}`);
+      this.hdmi_aud.delete(q);
+      lab.sim.write(buf, msg);
+      this.hdmi_aud_answered += 1;
+      this.log.push(['hdmiaud', `AUD_EXEC's reply [${[...msg].map((x) => x.toString(16).padStart(2, '0')).join('')}] read from queue ${q}`]);
+      h.skip_call({ ...r, d0: 0 });
+    }, 'S-HDMIAUD (reply)');
+  }
+  hdmi_aud_post(r, q) {
+    const lab = this.s.lab, fn = HDMI_AUD_POSTS.get(disasm(r.mdr)), [p, n] = unpack('<II', lab.sim.read(r.a0 >>> 0, 8));
+    const w = n === HDMI_AUD_MESSAGE ? unpack('<4I', lab.sim.read(p, n)) : null;
+    if (q !== apiQueues().AUD_EXEC || !w || w[1] !== fn || w[2] !== 1 || lab.sim.read(w[3], 1)[0] !== fn) {
+      throw new FirmwareError(`S-HDMIAUD: a post to queue ${q} from ${where(r.mdr)} (${n} bytes${w ? ` [${w.map(h8).join(' ')}]` : ''}): not AUD_EXEC function ${fn}`);
+    }
+    if (this.hdmi_aud.has(w[0])) throw new FirmwareError(`S-HDMIAUD: function ${fn} posted from ${where(r.mdr)} while the reply to queue ${w[0]} is not read`);
+    this.hdmi_aud.set(w[0], Uint8Array.from(pack('<III', 0, fn, w[3])));
+    this.log.push(['hdmiaud', `AUD_EXEC function ${fn} from ${where(r.mdr)}: taken, its reply kept for queue ${w[0]}`]);
+  }
+  // A-HDMICAL: where the build's predicate reads the calibration word (fact hdmi.calib), its value as the read
+  // returns it, when the store holds the image's template, is taken as a calibrated value (0); the predicate keeps the
+  // value only for its trace log (E146 0x504096df, E147 0x504177e6), so which calibrated value does not matter there
+  calib_install() {
+    const c = fact('hdmi.calib', null);
+    if (!c) return;
+    const lab = this.s.lab, ret = c.call + 7, b = lab.sim.read(runtime(c.call - 6), 13);
+    if (c.read !== SETTINGS_READ || b[0] !== 0x2c || unpack('<H', b.subarray(1, 3))[0] !== CALIB_KIND || b[6] !== 0xdd) {
+      throw new FirmwareError(`A-HDMICAL: the read at ${h8(c.call)} is not the settings read ${h8(SETTINGS_READ)}'s of kind 0x${CALIB_KIND.toString(16)}`);
+    }
+    lab.hook(ret, (h, r) => {
+      if ((r.d0 >>> 0) === CALIB_UNSET) {
+        this.calib_answered += 1;
+        if (lab.sim.packet('G' + packRegs({ ...r, d0: CALIB_ANSWER })) !== 'OK') throw new AssertionError('');
+      }
+      lab.passthrough(r);
+    }, 'A-HDMICAL');
+  }
+  install() {
+    this.module_queues = module_queues(this.s.lab.image);
+    // with the file system native (storage.mjs) the file module's own task, FILECLBK, takes its queue's requests
+    const fileq = this.s.storage ? this.s.storage.f.fileclbk.queue : null;
+    if (fileq !== null) this.module_queues.delete(fileq);
+    // with UI_OUT run (H-UIOUTSTART, play.mjs) its task answers the requests to its second queue, UI_OUT_EXEC, itself
+    // (src/fw/models.mjs ui_out: E143 0x5014f6aa..0x5014f736, E134's init links its counterpart the same way)
+    const uioutq = this.s.ui_out_tid ? apiQueues().UI_OUT_EXEC : null;
+    if (uioutq !== null) this.module_queues.delete(uioutq);
+    // with --audio on AUD_MAIN takes its queue AUD_EXEC natively, synchronous sends included (src/lab/audiohw.mjs
+    // H-AUDSTART)
+    const audq = this.s.audio_hw ? this.s.audio_hw.exec_queue() : null;
+    if (audq !== null) this.module_queues.delete(audq);
+    if (this.s.hdmi_port && audq === null) this.hdmi_aud_install();                // S-HDMIAUD: no AUD_MAIN to answer
+    if (this.s.hdmi_port && OUTDEV_SITES.every((a) => !isUnmapped(a)) && (audq !== null || this.hdmi_aud)) this.outdev = [];   // S-OUTDEV's rule
+    // A-HDMICAL in every camapp session, not only with --hdmi on: the predicate it answers is also the USB API
+    // isCommunicateUsbDevice's (68118: E146 0x50b0d755 -> 0x50ac5574 -> 0x50409695, which answers 1 when the
+    // predicate returns 0), so with the template the camera application took a USB host as talking to it and PLAY
+    // posted PC_START_PC_USB_SELECT (docs/hle-gaps/4.8.md 4.8.26)
+    this.calib_install();
+    // with the native lens (lens.mjs) LENS_MAIN (E143's task 92) and LENS_COMMAND (task 91) wait on their queues
+    // (X: the tasks in the queues' receive-wait lists after the bring-up), so S-MODACK, which takes the message,
+    // would take it from them: the two queues leave it; a synchronous send to them still returns E_OK below, the
+    // lab's own stand-in refusing it
+    if (this.s.lens) for (const q of [apiQueues().LENS_EXEC, apiQueues().LENS_COMMAND]) if (q !== null) this.module_queues.delete(q);
+    // with the play module native (playmod.mjs) PLAY_MAIN takes PLAY_EXEC's requests; its decode runs on S-IMGPIPE,
+    // and S-PLAYDEC stands in for one with a pre-reduction
+    if (this.play_native) { this.module_queues.delete(apiQueues().PLAY_EXEC); this.play_native.install(); }
+    if (this.s.storage?.f.hls) { this.media = new HlsMedia(this.s, this.s.storage); this.media.install(); }   // its HLS side (card_fs.hls)
+    this.s.lab.panel_done = true;                                                  // S-PANELDONE (menu.mjs)
+    const lab = this.s.lab;
+    lab.xcpu_served.add(CPU3);                                                     // S-CPU3: S-CPU2 leaves bank 3 to drain_cpu3
+    if (this.native_tra) lab.dispq_accept(HIST_DONE_SEND);                         // the histogram's cmd 16
+    if (this.native_tra) lab.assume('A-VSCHIST-3', true, [0, 1, 2]);              // its registers in a composite
+    if (this.native_tra) lab.assume('A-EVFLEVEL-1', true, [1]);                   // the EVF's OSD level after its open
+    if (this.native_tra) lab.wrap(OLY_EV_WAIT, (prev) => (h, r) => {                // S-HISTEND
+      if (disasm(r.mdr) !== HIST_WAIT_RETURN || !lab.in_display_run()) { prev(h, r); return; }
+      const from = `S-HISTEND from ${where(r.mdr)}`, busy = [0, 1, 2].filter((c) => lab.vsc.hist(c).state !== 0);
+      if (busy.length > 1) throw new FirmwareError(`${from}: the histogram runs on channels ${busy.join(', ')}`);
+      if (!busy.length) {
+        // the run has ended: its interrupt or its done callback is still to come, and the wait takes it natively
+        const vsc = (c, off) => lab.sim.u32(VSC_CHANNEL[c] + off);
+        const irq = [0, 1, 2].some((c) => vsc(c, VSC_INTST1) & vsc(c, VSC_INTEN1) & HIST_END_BIT);
+        const u16 = (at) => { const x = lab.sim.read(at, 2); return x[0] | x[1] << 8; };
+        const write = u16(DEFER_WRITE);
+        let queued = false;
+        for (let k = u16(DEFER_READ), n = 0; k !== write && n < DEFER_SLOTS; k = (k + 1) % DEFER_SLOTS, n++) {
+          if (lab.sim.u32(DEFER_RING + DEFER_SLOT_BYTES * k) === runtime(HIST_DONE_CALLBACK)) queued = true;
+        }
+        if (!irq && !queued) throw new FirmwareError(`${from}: no histogram run, no end interrupt and no done callback queued to set the flag`);
+        this.log.push(['histend', `DISPLAY cmd 15's histogram wait from ${where(r.mdr)}: the run already ended (${irq ? 'its interrupt' : 'its done callback'} pending)`]);
+        prev(h, r);
+        return;
+      }
+      const c = busy[0], n0 = lab.vsc.hist(c).runs, saved = { ...r };
+      for (let k = 0; lab.vsc.hist(c).runs === n0; k++) {
+        if (k >= HIST_END_FRAMES) throw new FirmwareError(`${from}: the run on channel ${c} did not end in ${k} frames`);
+        lab.run_to_frame(c, from);
+      }
+      this.hist_ends += 1;
+      this.log.push(['histend', `DISPLAY cmd 15's histogram wait from ${where(r.mdr)}: the run on channel ${c} ended at lab ${lab.lab_time()} ns`]);
+      if (lab.sim.packet('G' + packRegs(saved)) !== 'OK') throw new AssertionError('');
+      prev(h, saved);
+    }, 'S-HISTEND');
+    // the wait's result where it returns (its d0, which cmd 15 does not read) and the lab time, for the record
+    if (this.native_tra) lab.observe(HIST_WAIT_RETURN, (l, r) => this.hist_waited.push([r.d0 | 0, l.lab_time()]), 'obs-hist-wait');
+    // camapp 3 (TRAACK_KEPT): the receiver substance's send and the remote-call method run natively, not S-RPC
+    if (this.native_tra) for (const entries of RPC_ENTRIES) for (const e of entries) {
+      if (lab.hooks.get(runtime(e))?.[1] !== 'S-RPC') throw new FirmwareError(`camapp 3: ${h8(e)} is not S-RPC's hook`);
+      lab.hooks.delete(runtime(e));
+    }
+    if (ON_LAB_MODEL && uioutq !== null && !this.components) {                    // S-AFLOCK (TAKE_STATUS_SET's comment)
+      this.aflock = true;
+      lab.hook(AF_STATE_GET, (h, r) => {                                           // the AF module's state getter
+        if (this.af_stage !== 'focus' || !(r.a0 >>> 0)) { lab.passthrough(r); return; }
+        lab.sim.write(r.a0 >>> 0, pack('<HHH', AF_INDICATOR_FOCUS, 0, 0));
+        h.finish(r);
+      }, 'S-AFLOCK');
+    } else if (ON_LAB_MODEL && uioutq !== null && this.takepic_on && afResult()) {  // S-AFRESULT's AF state (AF_STATE_GET's comment)
+      this.afstate = true;
+      lab.hook(AF_STATE_GET, (h, r) => {
+        if (!this.afstate_focus || !(r.a0 >>> 0)) { lab.passthrough(r); return; }
+        lab.sim.write(r.a0 >>> 0, pack('<HHH', AF_INDICATOR_FOCUS, 0, 0));
+        this.afstate_answers += 1;
+        h.finish(r);
+      }, 'S-AFRESULT');
+    }
+    lab.dispq_deliver = [];                                                        // S-DISPQ's replies (pump)
+    lab.wrap(OLYQEWR, (prev) => (h, r) => {                                         // on top of S-DISPQ's hook
+      const q = r.d0 & 0xFFFF;
+      if (disasm(r.mdr) === API_SEND_RETURN && this.module_queues.has(q)) {
+        const p = lab.sim.u32(r.a0 >>> 0), w = [0, 1, 2, 3].map((k) => lab.sim.u32(p + 4 * k));
+        const then = this.take_ready(q, w), before = this.take_free(q, w);         // S-TAKERDY, S-TAKEFREE
+        if (then !== 'take') this.acks.push({ q, w, ...(then ? { then } : {}), ...(before ? { before } : {}) });
+        h.finish(r, { d0: 0 });                                                    // taken: not left in the queue
+        return;
+      }
+      if (disasm(r.mdr) === API_SEND_RETURN && this.take_native_post(r, q)) { h.finish(r, { d0: 0 }); return; }   // S-TAKEPIC, native route
+      if (this.hdmi_aud && HDMI_AUD_POSTS.has(disasm(r.mdr))) { this.hdmi_aud_post(r, q); h.finish(r, { d0: 0 }); return; }   // S-HDMIAUD
+      if (this.module_queues.has(q) && this.modpost(r, q)) { h.finish(r, { d0: 0 }); return; }   // S-MODPOST
+      return prev(h, r);
+    }, 'S-MODACK');
+    lab.queue_note = (q) => this.modpost_note(q);                                  // the blocked-send guard's
+    const own = lab._sync_send.bind(lab);
+    lab._sync_send = (h, r) => {
+      const q = r.d0 & 0xFFFF;
+      if (q === fileq || q === uioutq || q === audq) return lab.passthrough(r);   // FILECLBK, UI_OUT and AUD_MAIN reply natively
+      if (!this.module_queues.has(q)) {
+        try { return own(h, r); } catch (e) { if (!/its receiver does not run in the lab/.test(e.message)) throw e; }
+      }
+      this.log.push(['sync', `queue ${q} cmd ${r.d1} from ${where(r.mdr)}`]);
+      const then = this.take_ready_sync(q, r.d1 >>> 0, r.a0 >>> 0);              // S-TAKERDY (command 2)
+      if (then) this.acks.push({ q, w: [0, 0, r.d1 >>> 0, r.a0 >>> 0], then, sync: true });
+      h.finish(r, { d0: 0 });
+    };
+    const tra = (h, r, calls) => {
+      const req = r.a1 >>> 0, b = req ? lab.sim.read(req + 4, 2) : null;
+      this.log.push(['tra', `${b ? b[0] | (b[1] << 8) : -1} from ${where(r.mdr)}`]);
+      if (b && this.media?.f.ctrl && (b[0] | (b[1] << 8)) === this.media.f.ctrl.request) this.media.control(req);   // S-MDACTRL
+      if (b && this.outdev !== null && !this.native_tra && (b[0] | (b[1] << 8)) === TRA_OUTPUT_DEVICE) {   // S-OUTDEV
+        const [device, second, third] = unpack('<3I', lab.sim.read(req + 32, 12));
+        if (device !== OUTPUT_HDMI) throw new FirmwareError(`S-OUTDEV: TRA ${TRA_OUTPUT_DEVICE} from ${where(r.mdr)} asks for output device ${device}: only the HDMI output (${OUTPUT_HDMI}) is stood in`);
+        this.outdev.push([device, second, third]);
+      }
+      if (this.play_exec !== null) this.play_answer(this.play_exec);                // S-PLAYSEQ
+      this.play_exec = null;
+      if (this.native_tra && req && !TRAACK_KEPT.has(b[0] | (b[1] << 8))) { this.tra_through(b[0] | (b[1] << 8), r); return; }   // camapp 3
+      if (!req) { if (calls) h.finish_calls(r, { d0: 0 }); else h.finish(r, { d0: 0 }); return; }
+      // the request consumed: its vt[1] natively, then 0
+      const del = disasm(lab.sim.u32(lab.sim.u32(req) + 4 * REQUEST_DELETE_SLOT));
+      this.tra_deleted += 1;
+      if (calls) h.finish_calls_after(r, del, { a0: req }); else h.finish_after(r, del, { a0: req });
+    };
+    // (none on a build whose display sync the rule does not read, src/fw/facts.mjs displaySync)
+    const sync = dispsyncFacts();                    // (src/lab/dispsync.mjs, shared with nav's bring-up)
+    this.dispsync_fns = sync;
+    if (sync) observeDispsync(lab, sync, (code) => this.dispsync.add(code));
+    lab.observe(SHOOTING_START, () => { this.shooting = true; }, 'S-RELSEQ (shooting service)');
+    lab.observe(SHOOTING_END, () => {
+      this.shooting = false;
+      if (this.native_tra) { this.native_shot_started = false; this.native_cbs_step.clear(); }
+    }, 'S-RELSEQ (shooting service end)');
+    if (this.native_tra) lab.observe(SHOOT_POST, (l, r) => {
+      if (this.posting_cbs) return;
+      const id = r.d0 >>> 0, param = r.d1 >>> 0;
+      this.native_cbs.push([id, param]);
+      if (this.native_cbs.length > TRA_NATIVE_LOG) this.native_cbs.shift();
+      this.native_cbs_step.add(id);
+      if (id === CBS.START_SHOOTING_PICTURE) this.native_shot_started = true;
+      else if (id === CBS.END_SHOOTING_PICTURE) this.native_shot_started = false;
+      // S-RECVIEW on S-TAKEPIC's native route: the sequence's rec view callbacks, taken up after the run (tick)
+      if (this.takepic_route && (id === CBS_REQUEST_DISPLAY_RECVIEW || id === CBS.END_RECVIEW)) this.recview_due = id !== CBS.END_RECVIEW;
+    }, 'camapp 3 (native shooting callbacks)');
+    const fd = fact('func_direct.id', { sp: 28 });
+    lab.observe(FUNC_DIRECT_RUN, (l, r) => this.funcs.push(fd.reg ? r[fd.reg] >>> 0 : lab.sim.u32((r.sp >>> 0) + fd.sp)), 'S-RELSEQ function direct');
+    lab.hook(TRA_EXEC_CALL, (h, r) => tra(h, r, false), 'S-TRAACK');
+    // CapIod's write of the output-device property. S-OUTDEV keeps the one its event makes (output_device). Under
+    // control camapp 3 (prop_follow: the whole session) CapIod runs every output change itself (TRA 588 natively: the
+    // display switch, play.mjs native_switch; the HDMI plug and unplug, hdmi_input), and S-PROP's value follows its
+    // write as it is made, so that the application's reads at S-PROP's sites see the device the firmware opened: with
+    // the value of the lab's last open the application sends the GUI 131 again and again (X; docs/hle-gaps/4.3.md
+    // 4.3.10), and setOutputType finds no HDMI output and lays nothing out on channel 0 (X; docs/hle-gaps/4.9.md
+    // 4.9.3). It is not scoped to the input's step, since the firmware's chain is not: under K-DISPVSYNC the plug's
+    // second open (TRA 588, CapIod's 17) comes after the plug's 100 ms, and with S-PROP held at 16 there the
+    // application asked for the output change again at each read (X; docs/hle-gaps/4.1.md 4.1.23)
+    if (this.outdev !== null || this.native_tra) lab.observe(OUTDEV_PROP_SET, (l, r) => {
+      if ((r.d0 & 0xFFFF) !== lab.prop_device) return;
+      if (this.prop_follow) {
+        const v = r.d1 >>> 0;
+        this.log.push(['outdev', `S-PROP: property ${lab.prop_device} = ${v}, as written from ${where(r.mdr)} (the firmware's output change)`]);
+        lab.props.set(lab.prop_device, v);
+      } else if (this.outdev_prop !== undefined) this.outdev_prop = r.d1 >>> 0;
+    }, 'S-OUTDEV (output-device property)');
+    if (this.components) lab.hook(SCPU_STATUS, (h, r) => h.finish(r, { d0: 0 }), 'S-BOOTDONE (sub-CPU status)');
+    for (const a of LONG_TIMER_SET) lab.observe(a, (l, r) => {
+      const n = r.d0 & 0xFF, ms = r.d1 >>> 0;
+      if (ms === 0) this.long_timers.delete(n); else this.long_timers.set(n, l.lab_time() + ms * 1e6);
+    }, 'S-LONGTIMER');
+    // with the file system native (storage.mjs) the firmware counts the card's remaining shots and movie time itself,
+    // and its DCF remain count finds the drive mounted
+    const native = !!this.s.storage;
+    if (!native) lab.hook(SHOTS_QUERY, (h, r) => {
+      const n = Math.max(0, this.card_shots - this.images.length);
+      this.log.push(['card', `remaining shots from ${where(r.mdr)}: ${n}`]);
+      h.finish(r, { d0: n });
+    }, 'S-CARD');
+    if (!this.dcf_db()) lab.hook(IMAGE_COUNT, (h, r) => h.finish(r, { d0: (r.d1 >>> 0) === IMAGE_TYPE ? this.card_images() : 0 }), 'S-CARD (images)');
+    const mt = MODEL_INFO.dcf_mount_test;                                         // E143's count makes its own
+    if (mt && !native) lab.hook(mt.at, (h, r) => {
+      const status = r[mt.reg] >>> 0;
+      if (!(status & DRIVE_MOUNTED)) {
+        r = { ...r, [mt.reg]: (status | DRIVE_ERROR) >>> 0 };
+        if (lab.sim.packet('G' + packRegs(r)) !== 'OK') throw new AssertionError('');
+        this.log.push(['card', `DCF remain count from ${where(r.mdr)}: drive status ${hex(status)}, not mounted`]);
+      }
+      lab.passthrough(r);
+    }, 'S-CARD (mount test)');
+    // S-PLAYSEQ and S-PLAYCOMP: not with the play module native, whose tasks and the components answer (playmod.mjs)
+    if (!this.play_native) lab.observe(RSB_EXECUTE, (l, r) => this.play_execute(r.a0 >>> 0, r.mdr >>> 0), 'S-PLAYSEQ');
+    if (!this.play_native) lab.observe(SYNC_REQUEST, (l, r) => this.play_sync(r.d0 >>> 0, r.mdr >>> 0), 'S-PLAYSEQ (sync)');
+    const wrappers = fact('play.wrappers', Object.values(PLAY_COMPONENT).map((entry) => ({ entry }))).map((w) => w.entry);
+    const named = new Map(Object.entries(PLAY_COMPONENT).filter(([, at]) => !isUnmapped(at)).map(([name, at]) => [at, name]));
+    for (const [at, name] of named) if (!wrappers.includes(at)) throw new FirmwareError(`S-PLAYCOMP: ${name} placed at ${h8(at)}, not a wrapper of the component getter (fact play.wrappers)`);
+    if (!this.play_native) for (const at of wrappers) lab.hook(at, (h, r) => this.play_component(named.get(at) ?? `wrapper ${h8(at)}`, h, r), 'S-PLAYCOMP');
+    if (!native) lab.hook(MOVIE_TIME_QUERY, (h, r) => {
+      const ms = this.recording === null ? 0 : Math.floor((lab.lab_time() - this.recording) / 1e6);
+      const left = Math.max(0, CARD_MOVIE_S * 1000 - this.card_used_ms - ms);
+      lab.sim.write(r.a0 >>> 0, pack('<IIIIII', left, left, 0, ms, Math.floor(ms / 1000), 0));
+      this.log.push(['card', `movie time from ${where(r.mdr)}: ${left} ms left, ${ms} ms recording`]);
+      h.finish(r, { d0: 0 });
+    }, 'S-CARD (movie time)');
+    // S-MOVRATE: the movie record time's division by the movie info's frame rate (fact card.movie_rate,
+    // src/fw/facts.mjs movieRate: E118's, which divides without the test E143's time code conversion makes). The rate
+    // is the movie recorder's set-up's, 0 until a movie take or a movie's playback, on the camera too
+    // (docs/model-survey.md finding 59), and the MN103's DIVU by 0 leaves its quotient undefined
+    // (emu/FIDELITY-NOTES.md 3.2): while the rate is 0 the divide is not executed, its quotient taken as 0 (the
+    // camera's is ?; MDR, which the function sets again before its next divide, is left), and the record time runs on
+    // natively
+    const mr = fact('card.movie_rate', null) ?? null;
+    if (mr) {
+      const o = mr.div - 0x50000000;
+      if (lab.image[o] !== 0xF2 || lab.image[o + 1] !== 0x71) throw new FirmwareError(`S-MOVRATE: ${h8(mr.div)} is not divu d0,d1`);
+      lab.hook(mr.div, (h, r) => {
+        if (lab.sim.read(mr.rate, 1)[0] !== 0) { lab.passthrough(r); return; }
+        this.movie_rate_answered += 1;
+        if (this.movie_rate_answered === 1) this.log.push(['card', `movie record time's divu at ${where(r.pc)}: frame rate 0, quotient 0 (dividend ${hex(r.d1)})`]);
+        // past the divu with its quotient 0; the run loop's continue takes the next instruction (a passthrough here
+        // would single-step it with the breakpoints off, past any hook there)
+        if (lab.sim.packet('G' + packRegs({ ...r, d1: 0, pc: (r.pc + 2) >>> 0, fault: 0 })) !== 'OK') throw new AssertionError('');
+      }, 'S-MOVRATE');
+    }
+    lab.hook(TRA_EXEC_CALLS, (h, r) => tra(h, r, true), 'S-TRAACK (calls)');
+    lab.assume('A20', true);                                                       // playback's entry writes HILIGHT1 = 0
+    lab.observe(AUTO_THROUGH, (l, r) => this.s.scene_through?.((r.d0 >>> 0) !== 0), 'S-THROUGH');
+    lab.hook(OUTPUT_DISPLAY, (h, r) => {
+      if (this.s.device === 'evf') h.finish(r, { d0: OUTPUT_INTERNAL_EVF }); else lab.passthrough(r);
+    }, 'S-OUTDISP');
+    // with S-NVRAM the save runs natively down to the NAND write (menu.mjs), which keeps the store for the next session
+    if (!lab.env.nvram) lab.hook(SET_SAVE, (h, r) => {
+      if (!SET_SAVE_RETURNS.has(disasm(r.mdr))) throw new FirmwareError(`S-SETSAVE: 0x500421cd called from ${where(r.mdr)}; only the menu close (return 0x503f01a4) is listed`);
+      this.log.push(['setsave', `settings save from ${where(r.mdr)} skipped`]);
+      h.finish(r, { d0: 0 });
+    }, 'S-SETSAVE');
+    // a later model's save of its whole state block to flash (knob block_save): skipped the same way, from its
+    // listed callers only
+    const bs = knob('block_save', undefined);
+    if (bs) lab.hook(bs.fn, (h, r) => {
+      if (!bs.returns.includes(disasm(r.mdr))) throw new FirmwareError(`S-SETSAVE: the block save ${hex(bs.fn)} called from ${where(r.mdr)}, not a listed caller`);
+      this.log.push(['setsave', `block save from ${where(r.mdr)} skipped`]);
+      h.finish(r, { d0: 0 });
+    }, 'S-SETSAVE (block)');
+    lab.hook(PHASE_QUERY, (h, r) => {
+      if (this.movie_phase !== null) h.finish(r, { d0: this.movie_phase });
+      else if (ON_LAB_MODEL && !this.components && disasm(r.mdr) === STANDBY_GATE_RETURN && lab.sim.u32(SEQ_CONTROLLER) === 0
+        && this.standby()) {
+        this.standby_answers += 1;                                                   // S-SEQSTANDBY
+        h.finish(r, { d0: PHASE_STANDBY });
+      } else lab.passthrough(r);
+    }, 'S-RELSEQ (shooting phase)');
+    // S-THRTAKEOVER on S-TAKEPIC's route (E143, the default session since 2026-12-03; docs/hle-gaps/4.3.md 4.3.30;
+    // E146 and E147 under --camapp 3, their setter and word by the port, 4.3.36):
+    // CapThr's state word as the boot take-over's kinds 1 and 2 write it beside module 9's state 2, which S-TAKEOVER
+    // writes, so the sequence parts' S1 guard passes from the start as it does after the menu (4.1.7); without it the
+    // first S1 before a menu or playback took no picture on the route (X)
+    if (this.takepic_on && !this.s.native_boot_through) this.thr_takeover();   // (not on the native route's kind 0, 4.1.30)
+    // the TAKE probe (take.mjs, --take probe): TAKE_FUNC's queue leaves S-MODACK, S-TAKEREQ on top of its hooks
+    if ((this.s.opts.take ?? 'stand-in') !== 'stand-in') { this.take = new TakeProbe(this.s, this); this.take.install(); }
+    this.mdet?.watch_take();                                                        // the native route: TAKE's MDET requests (mdet.mjs)
+  }
+  // S-THRTAKEOVER (above; take.mjs for the probe's): CapThr's state word set through its own setter before the
+  // application starts
+  thr_takeover() {
+    const lab = this.s.lab, T = THR_TAKEOVER, set = A(T.set), word = A(T.word), was = lab.sim.u32(word) >>> 0;
+    lab.call(set, { d0: T.value }, null, null, 2000000);
+    if ((lab.sim.u32(word) >>> 0) !== T.value) throw new FirmwareError(`S-THRTAKEOVER: CapThr's state ${h8(lab.sim.u32(word))} at ${h8(word)} after its setter ${h8(set)}, not ${h8(T.value)}`);
+    this.thr_takeover_set = true;
+    this.log.push(['init', `S-THRTAKEOVER: CapThr's state ${h8(was)} -> ${h8(T.value)}`]);
+  }
+  // S-MODACK: the replies, each followed by a settle (a reply can bring the next request); S-DISPSYNC's releases;
+  // S-DISPQ's replies to the application's queue.
+  pump() {
+    const s = this.s, lab = s.lab, dq = lab.dispq_deliver ?? [];
+    for (let n = 0, m = 0, k = 0, d = 0, t = 0; dq.length || this.acks.length || this.play_pending.length || this.dispsync.size || this.take?.pending.length;) {
+      this.delivered += 1;
+      // S-TAKEREQ's replies (take.mjs), but not ahead of an S-MODACK reply queued before them (answerQueue)
+      if (this.take?.pending.length && !(this.acks.length && this.acks[0].seq < this.take.pending[0].seq)) {
+        if (++t > 200) throw new FirmwareError(`S-TAKEREQ: more than 200 replies in one step (${this.take.pending.length} pending)`);
+        this.take.deliver();
+        continue;
+      }
+      if (dq.length) {
+        if (++d > 200) throw new FirmwareError(`S-DISPQ: more than 200 DISPLAY replies in one step (${dq.length} pending)`);
+        const { q, msg } = dq.shift();
+        this.log.push(['dispq', `DISPLAY reply [${[...msg].map((b) => b.toString(16).padStart(2, '0')).join('')}] -> queue ${q}`]);
+        const desc = lab.alloc(pack('<II', lab.alloc(msg, 4), msg.length), 4);
+        lab.call(OLYQEWR, { d0: q, d1: 0xFFFFFFFF, a0: desc }, null, null, 2000000);
+        s.settle('S-DISPQ reply');
+        continue;
+      }
+      if (this.dispsync.size) {
+        if (++k > 20) throw new FirmwareError(`S-DISPSYNC: more than 20 releases in one step (devices ${[...this.dispsync].join(', ')})`);
+        const [code] = this.dispsync;
+        this.dispsync.delete(code);
+        this.dispsync_released += 1;
+        this.log.push(['dispsync', `sync words cleared, image sync kind ${this.dispsync_fns.kind} for device ${code}`]);
+        releaseDispsync(lab, this.dispsync_fns, code);
+        s.settle('S-DISPSYNC');
+        continue;
+      }
+      if (this.acks.length) {
+        if (++n > 200) throw new FirmwareError(`S-MODACK: more than 200 module requests in one step (${this.acks.length} pending)`);
+        const { q, w, then, before, sync } = this.acks.shift();
+        if (before) {                                                              // S-TAKEFREE: REC_IMAGE's event first
+          const F = takeFree();
+          this.takefree_events += 1;
+          this.log.push(['takefree', `REC_IMAGE's take-free event ${h8(F.event)} for shot ${before.shot} (the still record request of token ${h8(w[1])}, S-TAKEFREE)`]);
+          lab.call(MODULE_EVENT_PUBLISH, { d0: F.event, d1: before.shot, a0: 0 }, null, null, 50000000);
+          s.settle('S-TAKEFREE event');
+        }
+        if (!sync) {                                                               // (a synchronous send had its E_OK)
+          this.log.push(['ack', `queue ${q} [${w.map(h8).join(' ')}] -> queue ${w[0]}`]);
+          const payload = lab.alloc(pack('<III', 0, w[1], w[3]), 4);
+          const desc = lab.alloc(pack('<II', payload, 12), 4);
+          lab.call(OLYQEWR, { d0: w[0], d1: 0xFFFFFFFF, a0: desc }, null, null, 2000000);
+          s.settle('S-MODACK reply');
+        }
+        if (then?.af) this.af_result();                                           // S-AFRESULT: before the take-ready
+        if (then) {                                                                // S-TAKERDY / S-TAKECMPL: TAKE's module event
+          const done = then.kind === 'complete';
+          if (done) this.takecmpl_events += 1; else this.takerdy_events += 1;
+          const of = sync ? `synchronous command ${w[2]}` : `token ${h8(w[1])}`;
+          this.log.push(['takerdy', `TAKE's event ${h8(then.msg[1])} -> queue ${then.to} (the ${done ? 'take-picture' : 'take-ready'} of ${of} ${done ? 'complete, S-TAKECMPL' : 'finished'})`]);
+          const event = lab.alloc(pack('<II', lab.alloc(pack('<III', ...then.msg), 4), 12), 4);
+          lab.call(OLYQEWR, { d0: then.to, d1: 0xFFFFFFFF, a0: event }, null, null, 2000000);
+          s.settle(done ? 'S-TAKECMPL event' : 'S-TAKERDY event');
+        }
+        continue;
+      }
+      if (++m > 50) throw new FirmwareError(`S-PLAYSEQ: more than 50 play requests in one step (${this.play_pending.length} pending)`);
+      this.play_finish(this.play_pending.shift());
+    }
+    while (this.outdev?.length) this.output_device(this.outdev.shift());           // S-OUTDEV
+    // S-EXPOSE where the start's step ended before the shooting screen (--take native: the GUI leaves ID_ST_POWER_ON
+    // only after TAKE's power-on through start, which S-TAKEREQ's replies end after the start's step; docs/hle-gaps/4.1.md
+    // 4.1.32): the plan, and the lens's zoom ring with it, at the first pump that finds the screen
+    if (this.expose_deferred && s.opts.mutant !== 'no-exposeshoot' && lab.state() === STATE_SHOOTING) this.expose();
+    // H-REQ's request again after S-THROUGH's restart, where the application took IMG1 off meanwhile (play.mjs)
+    if (s.through_resend?.()) this.log.push(['through', `the through image restarted with IMG1 off: H-REQ's TH request sent again on the ${s.device} (S-THROUGH)`]);
+    // (camapp 3: the component's own TRA 588 opens the HDMI device, and the channel's line time is set at the end of
+    // the DISPLAY run that opened it, play.mjs _dispq_run, before the GUI waits on its vsync in the same step)
+    if (this.media && this.media.busy()) {                                         // S-MDACTRL / S-MEDIA (media.mjs)
+      this.media.tick();
+      for (const [k, d] of this.media.take_log()) this.log.push([`media ${k}`, d]);
+      if (lab.dispq_deliver?.length || this.acks.length || this.play_pending.length || this.dispsync.size) this.pump();
+    }
+  }
+  // camapp 3 (TRAACK_KEPT): the transaction handed to the exec natively; the exec's result recorded at its return
+  // address, where no other hook sits, first in first out per address (two tasks' sends from one site that return in
+  // the other order would swap their results; none seen)
+  tra_through(id, r) {
+    const lab = this.s.lab, ra = r.mdr >>> 0, rec = [id, where(r.mdr), null];
+    this.tra_native.push(rec);
+    if (this.tra_native.length > TRA_NATIVE_LOG) this.tra_native.shift();
+    let ret = this.tra_returns.get(ra);
+    if (ret === undefined && !lab.hooks.has(ra)) {
+      ret = [];
+      this.tra_returns.set(ra, ret);
+      lab.hook_rt(ra, (h, rr) => { const x = ret.shift(); if (x) x[2] = rr.d0 >>> 0; lab.passthrough(rr); }, 'camapp 3 (TRA result)', true);
+    }
+    if (ret) ret.push(rec);
+    lab.passthrough(r);
+  }
+  // S-OUTDEV: the component's event 224 built by its own constructor and made CapIod's current event, then its
+  // dispatchEvent natively, as its OXF thread would (S-BOOTDONE's way); CapIod opens the device from there
+  output_device([device, second, third]) {
+    const lab = this.s.lab, iod = lab.call(IOD_INSTANCE, {}).a0 >>> 0, st = lab.sim.u32(iod + RX_STATE);
+    if (st !== IOD_STATE_READY) throw new FirmwareError(`S-OUTDEV: CapIod ${h8(iod)} in state ${st}, not ${IOD_STATE_READY} (where it takes event 224)`);
+    const ev = lab.alloc(new Uint8Array(IOD_EVENT_BYTES), 4);
+    lab.call(IOD_EVENT_NEW, { a0: ev, d0: device, d1: second, a1: third }, null, null, 20000);
+    const dispatch = lab.sim.u32(lab.sim.u32(iod) + 4 * RX_DISPATCH_SLOT), old = lab.sim.u32(iod + RX_EVENT);
+    lab.sim.write(iod + RX_EVENT, pack('<I', ev));
+    this.log.push(['outdev', `TRA ${TRA_OUTPUT_DEVICE}: event 224 {${device}, ${second}, ${third}} to CapIod ${h8(iod)}`]);
+    this.outdev_prop = null;
+    // the firmware's tasks keep their clock while the dispatch runs on the lab task: at an idle point with every task
+    // waiting and one of them in a timed wait, lab time runs to the next event (as S-SHUTDOWN's call does, power.mjs),
+    // up to OUTDEV_MS. E146's and E147's OXF thread (task 167 on E146) yields one tick (dly_tsk(0), 0x503e64d0) before a
+    // deferred event its loop finds pending, which it does under --irq any; without a tick the idle found every task
+    // blocked
+    const lt = lab.lt, idlePrev = lt.on_idle, deadline = lab.lab_time() + OUTDEV_MS * 1e6;
+    lt.on_idle = (x) => {
+      const p = idlePrev ? idlePrev(x) : false;
+      if (p !== false || !lab.nk.timed_waiters().some((t) => t !== lt.tid)) return p;
+      if (lab.lab_time() >= deadline) throw new FirmwareError(`S-OUTDEV: CapIod's dispatch had not returned after ${OUTDEV_MS} ms of lab time; tasks ${JSON.stringify([...lab.task_states()])}`);
+      lab.run_to_event(deadline);
+      return 'again';
+    };
+    try { lab.calls(disasm(dispatch), { a0: iod }, undefined, undefined, 500000000); } finally {
+      lab.sim.write(iod + RX_EVENT, pack('<I', old));
+      lt.on_idle = idlePrev;
+    }
+    this.outdev_done.push([device, second, lab.sim.u32(iod + RX_STATE)]);
+    // S-PROP follows the output-device property CapIod wrote (X: 16 for HDMI, 0x50bea474), so that the application's
+    // reads of it at S-PROP's sites see the device the firmware opened, not the lab's last open
+    if (this.outdev_prop !== null) {
+      lab.props.set(lab.prop_device, this.outdev_prop);
+      this.log.push(['outdev', `S-PROP: property ${lab.prop_device} = ${this.outdev_prop}, as CapIod wrote it`]);
+    }
+    this.outdev_prop = undefined;
+    // the HDMI channel runs once the device is open (DisplayLab.hdmi_line: the firmware's format table's timing)
+    const opened = lab.sim.u32(OPENED_WORD);
+    if (opened & HDMI_MASK) this.log.push(['outdev', `HDMI open: mask ${h8(opened)}, ${JSON.stringify(lab.hdmi_line(opened & HDMI_MASK))}`]);
+    this.s.settle('S-OUTDEV');
+  }
+  // S-CARD: whether the firmware's own DCF database holds the pictures: where REC's recorder records them (storage.mjs
+  // record(): the build's recorder read, fact 'recorder') or REC_FILE records them natively (rec.mjs: the same
+  // registration request), the registration counts each in the same session, and the
+  // media API's image count (IMAGE_COUNT) and each picture's folder and number are the database's (S-CARD's image
+  // count and list retired there); this.images keeps the lab's record of each capture
+  dcf_db() { return !!this.s.storage?.f.recorder || !!this.s.storage?.rec; }
+  // S-CARD: the pictures on the card (none while it is out of the slot or not mounted): with the DCF database its count
+  // of type 1 in the first slot, read where the media API's getter reads it (fact dcf.counts: the table of 52 bytes a
+  // slot, +4 + 4 * type), else S-CARD's list's. drive 1: the second slot's card (the table's second row), where the
+  // lab models it
+  card_images(drive = 0) {
+    if (drive !== 0) return this.slot_mounted(drive) ? this.s.lab.sim.u32(DCF_COUNTS + DCF_COUNTS_SLOT * drive + 4 + 4 * IMAGE_TYPE) >>> 0 : 0;
+    if (this.s.storage && !this.s.storage.mounted) return 0;
+    return this.dcf_db() ? this.s.lab.sim.u32(DCF_COUNTS + 4 + 4 * IMAGE_TYPE) >>> 0 : this.images.length;
+  }
+  // S-CARD: whether a slot's card is mounted: the first slot's by S-CARD's and S-MEDIA's own requests; the second
+  // slot's read back from the file layer's drive status (control camapp 3's media manager mounts it itself)
+  slot_mounted(drive) { return drive === 0 ? this.s.storage.mounted : this.s.storage.refresh(drive).mounted; }
+  // S-CARD: the slots a still goes to, by the firmware's own rule: the HLS record controller's card choice
+  // (CmpSts_RecordController 0x50c73f16, docs/hle-gaps/4.8.md 4.8.12 and 4.8.14, D) reads the save mode (setting 1129) and
+  // the save slot (1130) from the settings store; for the modes 0 (Standard) and 1 (Auto Switch) it names the card of
+  // the save slot (its 1 + slot, which DevRec_Rec::recordMedia 0x50d8b0a1 makes REC's Media = slot, Media2 none; Auto
+  // Switch's move of the save slot off a full card is the application's own (validateAutoCardSwitch, docs/hle-gaps/4.8.md 4.8.14), which
+  // runs before the picture's end, so the save slot is read here as it leaves it). For
+  // 2 to 5 (Dual Independent and Dual Same, each with the arrow down and up: the menu's names, X) it names both cards
+  // where its own test 0x50c73fd5 passes for both (3: Media 0, Media2 1), else the one slot that passes, else none;
+  // the lab takes a mounted card's slot as passing (I: the test reads the slot's remaining count, which a card that
+  // is not full has). Returns {drives: [the drives, Media's first; none where no slot has a mounted card], mode}. Dual
+  // Independent (2, 3) names the cards as Dual Same does; whether REC_IMAGE then encodes once for both cards or once
+  // for each follows the second slot's own image settings in the shot record, which TAKE's shot record fill writes
+  // natively (H-TAKEFILLS, 0x503bbb6f) and rec.mjs record reads (docs/hle-gaps/4.8.md 4.8.20; the settings different,
+  // two images, one on each card, 4.8.24). The arrow down (2, 4)
+  // with one card stops the session: the application's card check refuses it
+  // (checkMediaErrorSubAppMdlShootingCmn 0x5105c978, D; what the release then does is not read)
+  record_cards() {
+    const lab = this.s.lab, { mode, slot } = this.s.storage.f.slots.record, m = lab.get(mode), v = lab.get(slot);
+    if (!(m >= 0 && m <= 5)) throw new FirmwareError(`S-CARD: the still save mode (setting ${mode}) is ${m}, not one of 0..5`);
+    if (v !== 0 && v !== 1) throw new FirmwareError(`S-CARD: the still save slot (setting ${slot}) is ${v}, neither 0 nor 1`);
+    if (m <= 1) return { drives: this.slot_mounted(v) ? [v] : [], mode: m };
+    const drives = [0, 1].filter((d) => this.slot_mounted(d));
+    if ((m === 2 || m === 4) && drives.length === 1) throw new FirmwareError(`S-CARD: the still save mode (setting ${mode}) is ${m}, ${m === 2 ? 'Dual Independent' : 'Dual Same'} with the arrow down, and only slot ${drives[0] + 1} has a card: the application's card check refuses it (0x5105c978), and what the release then does is not read (docs/hle-gaps/4.8.md 4.8.14)`);
+    return { drives, mode: m };
+  }
+  // S-PLAYSEQ: the card's pictures in the order the play module gives them, {folder, number}: with the DCF database
+  // its fnode of each index (storage.mjs fnode), else S-CARD's list
+  card_list() {
+    if (!this.dcf_db()) return this.images;
+    const n = this.card_images(), out = [];
+    for (let i = 1; i <= n; i++) {
+      const p = this.s.storage.fnode(i);
+      if (p === null) throw new FirmwareError(`S-PLAYSEQ: the DCF database counts ${n} pictures and has no fnode of index ${i}`);
+      out.push(p);
+    }
+    return out;
+  }
+  // S-PLAYCOMP: the image shown: the lab's record of its capture where the session took it, else its folder and number
+  shown() {
+    const p = this.play_cur === null ? null : this.play_list[this.play_cur] ?? null;
+    return p && (this.images.find((im) => im.folder === p.folder && im.number === p.number) ?? p);
+  }
+  // S-CARD's media status of a slot (slot 0: first slot, CARD_STATUS; slot 1: second slot, CARD_STATUS - 8),
+  // as S-MEDIA's change leaves it (media.mjs MEDIA_NOT_PRESENT's evidence; src/fw/facts.mjs mediaStatus)
+  card_status(value, slot = 0) {
+    const at = cardStatusAddr(CARD_STATUS, slot);
+    this.s.lab.sim.write(at, pack('<I', value));
+    return at;
+  }
+  // S-CARD, after a format from the menu (media.mjs S-MDACTRL): the card's pictures are gone
+  card_formatted() {
+    this.log.push(['card', `formatted: ${this.images.length} image(s) gone`]);
+    this.images = [];
+    this.play_list = [];
+    this.play_cur = null;
+  }
+  // S-CARD, after an erase all from the menu (media.mjs S-MDACTRL; the DCF edit's ALL_DELETE ran natively): the
+  // records of the pictures the database no longer lists are gone (a locked picture stays), and no image is shown
+  card_erased() {
+    const kept = this.card_list(), n = this.images.length;
+    this.images = this.images.filter((im) => kept.some((p) => p.folder === im.folder && p.number === im.number));
+    this.log.push(['card', `erase all: ${n - this.images.length} image(s) gone, ${kept.length} left on the card`]);
+    this.play_list = [];
+    this.play_cur = null;
+  }
+  // S-PLAYSEQ: one play request finished as the play module would (an asynchronous request through its notify), or
+  // the end of the play service
+  play_finish(p) {
+    const s = this.s, lab = s.lab;
+    if (p.end) {
+      this.log.push(['play', 'endPlayService']);
+      this.play_cur = null;
+      s.scene_playview?.(null);                                                     // S-PLAYVIEW
+      return;
+    }
+    if (p.id === PLAY_START) {
+      this.play_list = this.card_list();
+      this.play_cur = this.play_list.length ? this.play_list.length - 1 : null;
+      lab.call(SYNC_RESPONSE_GET, null, null, null, 2000000);                      // the response block, as its first reader makes it
+    }
+    if (p.erase) this.play_erase(p);                                              // H-OBJDEL
+    this.log.push(['play', `request ${p.id} finished`]);
+    if (p.id === PLAY_MOVE) lab.sim.write(MOVE_STATE, pack('<H', 0));             // S-PLAYCOMP: the move completes
+    const result = lab.alloc(new Uint8Array(4), 4);
+    lab.sim.write(SP + 4, new Uint8Array(4));                                       // the notify's stack argument
+    lab.calls(disasm(p.notify), { a0: result, a1: p.rsb, d0: p.id, d1: NOTIFY_DONE }, undefined, undefined, 50000000);
+    s.settle(`S-PLAYSEQ ${p.id}`);
+    if ((p.id === PLAY_SINGLE_FRAME || p.id === PLAY_MOVE) && this.play_cur !== null) s.scene_playview?.(this.views.get(this.shown().release) ?? false);
+  }
+  // S-PLAYSEQ: an asynchronous play request at its RSB's execute (rsb; from: the execute's return address): taken to
+  // be finished after the step, or refused (playRequestKind) before anything is taken
+  play_execute(rsb, from) {
+    const sim = this.s.lab.sim, req = sim.u32(rsb + RSB_REQUEST) >>> 0;
+    if (!req) return;
+    const pb = sim.read(req + 16, 2);
+    const p = { rsb, id: sim.u32(req) >>> 0, notify: sim.u32(req + 4) >>> 0, param: pb[0] | (pb[1] << 8) };
+    const kind = playRequestKind(p.id, this.erase_unnative());
+    if (kind?.refuse) throw new FirmwareError(`S-PLAYSEQ: ${kind.refuse} (from ${where(from)})`);
+    if (kind?.erase) p.erase = true;
+    this.play_pending.push(p);
+    this.play_exec = p;
+  }
+  // S-PLAYSEQ: a synchronous play request where its id is set (from: the setter's return address)
+  play_sync(id, from) {
+    if (SYNC_ERASE.has(id)) {
+      throw new FirmwareError(`S-PLAYSEQ: synchronous play request ${id} (${SYNC_ERASE.get(id)}) from ${where(from)} erases from the card; its component path is not read, and answering it would keep the file (docs/model-survey.md findings 110 and 137)`);
+    }
+    if (id === SYNC_PLAY_END) this.play_pending.push({ end: true });
+    this.play_exec = { sync: id };
+  }
+  // H-OBJDEL: whether eraseCurrent runs natively: the build's erase calls read (fact 'erase') and the pictures in the
+  // firmware's DCF database (dcf_db), whose index the calls take; erase_unnative: why not, or null
+  erase_native() { return this.erase_unnative() === null; }
+  erase_unnative() {
+    if (eraseFacts() === null) return `the rule reads no picture file API's erase calls in ${MODEL}'s build (docs/model-survey.md finding 140)`;
+    if (!this.dcf_db()) return `${MODEL}'s DCF database learns of the lab's pictures only at a mount, so its index is not the picture's (finding 140)`;
+    return null;
+  }
+  erase_facts() { return eraseFacts(); }
+  // S-PLAYSEQ's eraseCurrent with H-OBJDEL (ERASE_REQUESTS' comment has the component's path): the picture shown is
+  // erased by the firmware's own calls in the component's order, each made from the lab's task as the component's
+  // thread makes them. The attribute first: a protected picture is refused (the component answers 0xf000003a there;
+  // how that reaches the GUI is not read, and E143's GUI asks isProtect before it sends the request). Then the
+  // picture file API's object delete for the picture's index, the whole object: it posts FILECLBK the DCF edit's
+  // object delete, which runs natively and replies to the API's queue, where the application's event task takes the
+  // reply. The reply's status is FILECLBK's (0: erased); any other stops the session (the component's error path is
+  // not read). Then, as the component after the reply (0x50bc09e6): the pictures are the database's again, and the
+  // image shown keeps its index, or takes the last where it was past the count; none left: no image
+  play_erase(p) {
+    const s = this.s, lab = s.lab, st = s.storage, f = eraseFacts();
+    if (this.play_cur === null || !this.play_list.length) throw new FirmwareError(`S-PLAYSEQ: play request ${p.id} (${ERASE_REQUESTS.get(p.id)}) with no picture shown`);
+    const index = this.play_cur + 1, pic = this.play_list[this.play_cur], n0 = this.card_images();
+    const name = `${pic.folder}-${String(pic.number).padStart(4, '0')}`;
+    const attr = lab.call(f.attribute, { d0: ERASE_DRIVE, d1: index }, null, null, 2000000).d0 & 0xFF;
+    if (attr & ATTR_PROTECT) {
+      throw new FirmwareError(`S-PLAYSEQ: play request ${p.id} (${ERASE_REQUESTS.get(p.id)}) for the protected picture ${name} (attribute 0x${attr.toString(16)}): the component answers 0x${ERASE_PROTECTED.toString(16)} and erases nothing, which the lab does not deliver (docs/model-survey.md finding 139)`);
+    }
+    const { status, ms } = st.api_request(() => lab.call(f.object_delete, { d0: ERASE_DRIVE, d1: index, a0: 0 }, null, null, 20000000).d0 >>> 0,
+      `object delete of ${name}`, 'H-OBJDEL');
+    if (status !== 0) throw new FirmwareError(`H-OBJDEL: the object delete of ${name} (index ${index}): FILECLBK's status 0x${status.toString(16)}; the component's error path is not read`);
+    this.images = this.images.filter((im) => im.folder !== pic.folder || im.number !== pic.number);
+    this.play_list = this.card_list();
+    const n = this.play_list.length;
+    if (n !== n0 - 1) throw new FirmwareError(`H-OBJDEL: the DCF database counts ${n} pictures after the object delete of ${name}, ${n0} before`);
+    this.play_cur = n ? Math.min(this.play_cur, n - 1) : null;
+    // S-PLAYVIEW: with none left the plane no longer holds the erased picture's frame, as at a play start with none (I)
+    if (this.play_cur === null) s.scene_playview?.(null);
+    this.erased += 1;
+    this.log.push(['erase', `${name} (index ${index} of ${n0}) erased by the object delete in ${ms} ms: ${n} left, ${this.play_cur === null ? 'no image' : `image ${this.play_cur + 1}`} shown`]);
+  }
+  // S-PLAYSEQ: the play module's answer to a request while the transaction runs (in S-TRAACK's exec): a synchronous
+  // request's response (the PlyComSyncRsb response block, *SYNC_RESPONSE), an asynchronous one's first notification
+  // (kind 1: its data copied into the waiting result's buffer, *(*RSB_RESULT + 8), 0x50ad3d95), written as the notify
+  // would write them. canMoveCurrent (sync 344, direction u16 at +0 of its parameters): +8 1 (it can: the images
+  // wrap around, I), +16 0 (no page change); moveCurrent (9, direction u16 at +16 of the request: 3 left, 4 right):
+  // the move result at +4 of the data (MOVE_RESULT, I), and the image shown moves. getNumber (sync 5), which
+  // OlyHfwOpePlyCom::getNumber sends where it asks no play component (E143 with its mode word at 3, the E118 family
+  // always, D; the addresses in docs/model-survey.md finding 52): +4 the image's index, +8 its file number, +10 its
+  // folder (u16), as both read them back (D); the index counts from 1 as the component's getNumber does (I).
+  // getStillInfo (sync 3), which PlyCom sends where it asks no component as getNumber: still_record. getHistogram (sync
+  // 7): an empty histogram, its flag bytes and bins 0 (HISTOGRAM): the module would count the decoded picture's
+  // levels, which the lab does not decode (I); unanswered, the GUI drew whatever the last answer left in the block as
+  // bars (X: the E118 family's INFO after getNumber's index at +4).
+  play_answer(p) {
+    const lab = this.s.lab, n = this.play_list.length;
+    if (p.sync === SYNC_GET_NUMBER) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0, img = this.shown();
+      if (!res) throw new FirmwareError('S-PLAYSEQ: getNumber before the response block exists');
+      lab.sim.write(res + 4, pack('<IHH', img ? this.play_cur + 1 : 0, img ? img.number : 0, img ? img.folder : 0));
+      this.log.push(['play', `getNumber: ${img ? `image ${this.play_cur + 1}, ${img.folder}-${String(img.number).padStart(4, '0')}` : 'no image'}`]);
+    } else if (p.sync === SYNC_STILL_INFO) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0, img = this.shown();
+      if (!res) throw new FirmwareError('S-PLAYSEQ: getStillInfo before the response block exists');
+      this.still_record(res, img, 'play');
+    } else if (p.sync === SYNC_HISTOGRAM) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0;
+      if (!res) throw new FirmwareError('S-PLAYSEQ: getHistogram before the response block exists');
+      for (const at of HISTOGRAM.flags) lab.sim.write(res + at, Uint8Array.of(0));
+      for (const at of HISTOGRAM.bins) lab.sim.write(res + at, new Uint8Array(HISTOGRAM.bin_bytes));
+    } else if (p.sync === SYNC_IMAGE_TYPE) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0, img = this.shown();
+      if (!res) throw new FirmwareError('S-PLAYSEQ: getImageType before the response block exists');
+      lab.sim.write(res, pack('<H', img ? IMAGE_TYPE_STILL : 0));
+      this.log.push(['play', `getImageType: ${img ? IMAGE_TYPE_STILL : 'no image, 0'}`]);
+    } else if (SYNC_ZERO.has(p.sync)) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0;
+      if (!res) throw new FirmwareError(`S-PLAYSEQ: ${SYNC_ZERO.get(p.sync)} before the response block exists`);
+      // isProtect: the attribute of the picture shown, bit 0, as S-PLAYCOMP's isProtect answers it (finding 155)
+      const v = p.sync === SYNC_IS_PROTECT && this.play_cur !== null ? (this.play_list[this.play_cur]?.attr ?? 0) & ATTR_PROTECT : 0;
+      lab.sim.write(res, pack('<I', v));
+      this.log.push(['play', `${SYNC_ZERO.get(p.sync)} (sync ${p.sync}): ${v}`]);
+    } else if (p.sync === SYNC_CAN_MOVE) {
+      const res = lab.sim.u32(SYNC_RESPONSE) >>> 0;
+      if (!res) throw new FirmwareError('S-PLAYSEQ: canMoveCurrent before the response block exists');
+      lab.sim.write(res + 8, pack('<III', n > 1 ? 1 : 0, 0, 0));
+    } else if (p.id === PLAY_MOVE && this.play_cur !== null && n) {
+      const step = p.param === MOVE_RIGHT ? 1 : p.param === MOVE_LEFT ? -1 : 0;
+      this.play_cur = (this.play_cur + step + n) % n;
+      const wait = lab.sim.u32(RSB_RESULT) >>> 0;
+      if (wait) lab.sim.write((lab.sim.u32(wait + 8) >>> 0) + 4, pack('<I', MOVE_RESULT));
+      this.log.push(['play', `moveCurrent ${p.param}: image ${this.play_cur + 1} of ${n}`]);
+    } else if (p.sync !== undefined && p.sync !== SYNC_PLAY_END) {                 // its response left as it is
+      this.log.push(['play', `sync request ${p.sync}: not answered`]);
+    }
+  }
+  // S-CARD: S-SCENE's view of the capture (its scene, time and exposure) at the S2 down of a release
+  card_view(view) {
+    if (this.view_release === null) return;        // an S2 that released nothing (playback)
+    this.views.set(this.view_release, view);
+    this.view_release = null;
+  }
+  // S-PLAYCOMP: one of OlyHfwOpePlyCom's calls into the play component, for the image shown
+  play_component(name, h, r) {
+    const lab = this.s.lab, img = this.shown();
+    const put = (at, fmt, ...v) => lab.sim.write(at >>> 0, pack(fmt, ...v));
+    if (name === 'getNumber') {                    // a1 index, d0 file number, d1 folder (0x50acf1a8 -> 0x50c4680f)
+      put(r.a1, '<I', img ? this.play_cur + 1 : 0); put(r.d0, '<I', img ? img.number : 0); put(r.d1, '<I', img ? img.folder : 0);
+    } else if (name === 'getStillInfo' && img) {   // a1 the struct (the component's vt+240)
+      this.still_record(r.a1 >>> 0, img, 'playcomp');
+    } else if (name === 'get_img_type') {
+      this.log.push(['playcomp', `get_img_type: ${img ? IMAGE_TYPE_STILL : 'no image, 0'}`]);
+      h.finish(r, { d0: img ? IMAGE_TYPE_STILL : 0 });
+      return;
+    } else if (name === 'isProtect') {             // the component's own test: the picture's attribute, bit 0 (0x50c3a742)
+      const attr = this.play_cur === null ? 0 : this.play_list[this.play_cur]?.attr ?? 0;
+      h.finish(r, { d0: attr & ATTR_PROTECT });
+      return;
+    } else if (!['isRecording', 'getStillInfo'].includes(name)) {
+      this.log.push(['playcomp', `${name} from ${where(r.mdr)}: not modelled, 0`]);
+    }
+    h.finish(r, { d0: 0 });
+  }
+  // S-PLAYCOMP / S-PLAYSEQ: the still information of the image shown (img; null: none, all 0) at info, in the
+  // converter's layout (STILL, fact play.still), from the picture's own record (S-CARD's, kept at its capture): the
+  // date the camera's clock gave (S-CARD's clock(): the firmware's own read, each build's default while the clock is
+  // not set, X), the size of its file's JPEG (S-RECFILE's, the frame the lab encodes), its exposure time (S-SCENE's at
+  // the capture; the release's, DEFAULT_SHUTTER_S, without it), with S-SCENE's capture its f-number, bias and ISO, and
+  // the lens's focal length at the capture in tenths of a mm (S-CARD's lens_focal: S-LENS's zoom step, the native
+  // lens's or a built-in lens's getter's, since 2026-11-16; 0 before on E145, E129 and E132). A field the image does
+  // not have is 0: the date where the read is not placed, the size of a picture with no file (no file system), the
+  // focal length with no lens, the f-number, bias and ISO without S-SCENE's capture; the focal length and ISO are left
+  // out where the rule reads no layout (fact play.still null, logged). Written alike in the component's struct
+  // (S-PLAYCOMP: E143's, E146's, E147's and the E144 family's PlyCom; before 2026-11-02 the size 5184 x 3888 and the
+  // exposure alone, no date or focal length, X) and in the play module's response block (S-PLAYSEQ: the E118
+  // family's), which every synchronous answer shares (getNumber's +4..+11, canMoveCurrent's +8..+19): each field
+  // whole. kind: the log's key. (The ISO was E143's u32 +100 on every body before 2026-10-31, a field the E144
+  // family's converters read as another, X: finding 58.)
+  still_record(info, img, kind) {
+    const lab = this.s.lab, layout = fact('play.still', STILL_E143) ?? null;
+    const put = (at, fmt, ...v) => lab.sim.write(at >>> 0, pack(fmt, ...v));
+    const cap = img ? this.views.get(img.release)?.capture ?? null : null, t = cap ? cap.shutter_s : DEFAULT_SHUTTER_S;
+    const date = img?.clock?.date ?? [0, 0, 0, 0, 0, 0], size = img?.size ?? [0, 0];
+    put(info + STILL.date, '<HBBBBBB', ...date, 0);
+    put(info + STILL.size, '<HH', ...size);
+    put(info + STILL.exp_time, '<II', ...(!img ? [0, 0] : t >= 1 ? [Math.round(t * 10), 10] : [1, Math.round(1 / t)]));
+    put(info + STILL.f_number, '<II', ...(cap ? [Math.round(cap.aperture * 10), 10] : [0, 0]));
+    put(info + STILL.exp_bias, '<iI', ...(cap ? [Math.round(cap.ev_offset * 10), 10] : [0, 0]));
+    if (layout === null) this.log.push([kind, 'still information: the build\'s converter is of a form the rule does not read (fact play.still null): no focal length or ISO']);
+    else {
+      put(info + layout.focal.at, layout.focal.size === 2 ? '<H' : '<I', img?.focal_mm ? Math.round(img.focal_mm * 10) : 0);
+      put(info + layout.iso.at, layout.iso.size === 2 ? '<H' : '<I', cap ? cap.iso : 0);
+    }
+    this.log.push([kind, `getStillInfo: ${img ? `image ${this.play_cur + 1}, ${date.join('-')} (clock status ${img.clock?.status ?? '-'}), ${size.join('x')}, ${img.focal_mm ?? '-'} mm` : 'no image'}`]);
+  }
+  // S-RELSEQ
+  // S-CPU3: ring [3][0]'s entries (function, argument) taken off in order and the bank-3 doorbell acknowledged, each
+  // by its function: DISP_FRAME's remote call (0x5002587a) adds its bits for one turn of DISP_FRAME after the drain
+  // (S-DISPFRAME), MDET's post (src/fw/models.mjs mdet.post.fn) runs CPU 3's side at once (S-MDETDL, mdet.mjs); any
+  // other function is an error. nested: the drain runs inside a harness call (the MDET poster's return path), where
+  // DISP_FRAME's turn, a harness call of its own, would reuse that call's stack: its bits wait for the next drain
+  drain_cpu3(nested = false) {
+    if (this.s.cpu3) return;                                                       // --cpu3 native: core 3 takes them
+    const lab = this.s.lab, intc = lab.nk.intc;
+    if (intc === null || (!intc.ipi_pending(CPU3) && !this.df_bits)) return;   // nothing posted, nothing left
+    const [wp, rp, ring, bit] = lab.ipi_desc(CPU3, 0);
+    const mdetFn = this.mdet ? runtime(this.mdet.f.post.fn) : null;
+    let bits = this.df_bits;
+    this.df_bits = 0;
+    while (intc.ipi_pending(CPU3)) {
+      // the entries posted so far taken off and the doorbell acknowledged, then each served (an MDET post's service
+      // may post more: the next round takes those)
+      const w = lab.sim.read(wp, 1)[0], entries = [];
+      for (let k = lab.sim.read(rp, 1)[0]; k !== w; k = (k + 1) % 32) entries.push([k, lab.sim.u32(ring + 8 * k), lab.sim.u32(ring + 8 * k + 4)]);
+      lab.sim.write(rp, Uint8Array.of(w));
+      intc.ipi_request(CPU3, 0, bit);
+      for (const [k, fn, arg] of entries) {
+        if (fn === runtime(CPU3_REMOTE_CALL)) {
+          this.log.push(['cpu3', `remote call argument ${h8(arg)}`]);
+          bits |= arg & 0xFF;
+        } else if (fn === mdetFn) {
+          this.log.push(['cpu3', `MDET post ${h8(arg)}`]);
+          this.mdet.serve(arg);                                                     // S-MDETDL
+        } else if (this.mdet?.event_fn(fn)) {
+          this.log.push(['cpu3', `MDET event ${h8(fn)} ${h8(arg)}`]);
+          this.mdet.serve(arg, this.mdet.event_fn(fn));                             // S-MDETDL
+        } else if (PLAY_FACE && fn === runtime(PLAY_FACE.fn) && lab.sim.read(arg, 1)[0] === PLAY_FACE_KIND) {
+          this.play_face(arg);                                                      // S-PLAYFACE
+        } else {
+          throw new FirmwareError(`S-CPU3: ring [3][0] entry ${k}: function ${h8(fn)}, not DISP_FRAME's ${h8(runtime(CPU3_REMOTE_CALL))}${mdetFn === null ? '' : ` or MDET's ${h8(mdetFn)}`}`);
+        }
+      }
+    }
+    if (bits && nested) this.df_bits = bits;
+    else if (bits) this.dispframe_turn(bits);                                      // S-DISPFRAME
+  }
+  // S-PLAYFACE (above): MDET's kind 9, the play module's face detection, answered as CPU 3's MDET_DL_REQ ends it, with
+  // no detection run: the slot's mark cleared (as fn does once it has queued the request) and bit 0x80 of CPU 0's flag
+  // set (A-PLAYFACE-1, I: no face is found; MDET does not run on these bodies in the lab, so the results the play module
+  // reads next are MDET's as the boot left them)
+  play_face(slot) {
+    const lab = this.s.lab, [lo, hi] = lab.sim.read(PLAY_FACE.flag, 2), flag = lo | (hi << 8);
+    lab.sim.write(slot, Uint8Array.of(0));
+    const [rc] = lab.nk.svc('set_flg', { d0: flag, d1: PLAY_FACE.bit }, null, 200000);
+    if (rc !== K.E_OK) throw new FirmwareError(`S-PLAYFACE: set_flg(${flag}, ${h8(PLAY_FACE.bit)}) = ${rc}`);
+    this.play_faces = (this.play_faces ?? 0) + 1;
+    this.log.push(['cpu3', `S-PLAYFACE: MDET's face detection (kind 9, slot ${h8(slot)}) answered on flag ${flag} bit ${h8(PLAY_FACE.bit)}, no detection run`]);
+  }
+  // S-BOOTDONE: the reactives of BOOT_OBJECTS on the HLS heap (vtable word at their start)
+  boot_objects() {
+    const lab = this.s.lab, heap = lab.sim.read(HLS_HEAP, HLS_HEAP_END - HLS_HEAP);
+    const dv = new DataView(heap.buffer, heap.byteOffset, heap.byteLength), out = [];
+    const want = new Map(BOOT_OBJECTS.map((b) => [b[1], b]));
+    for (let o = 0; o + 4 <= heap.length; o += 4) { const b = want.get(dv.getUint32(o, true)); if (b) out.push([b, HLS_HEAP + o]); }
+    return out;
+  }
+  // One event (an object of the event class's vtable with its id at +4) made the reactive's current event and
+  // dispatched (its dispatchEvent), as its OXF thread would; then a settle.
+  dispatch(obj, dispatch_fn, [vt, id]) {
+    const lab = this.s.lab;
+    const ev = lab.alloc(new Uint8Array(64), 4);
+    lab.sim.write(ev, pack('<IH', vt, id));
+    const old = lab.sim.u32(obj + RX_EVENT);
+    lab.sim.write(obj + RX_EVENT, pack('<I', ev));
+    lab.calls(dispatch_fn, { a0: obj }, undefined, undefined, 200000000);
+    lab.sim.write(obj + RX_EVENT, pack('<I', old));
+    this.s.settle(`S-BOOTDONE ${id}`);
+  }
+  boot_done() {
+    const lab = this.s.lab;
+    if (!this.components || this.native_tra || this.boot_finished) return;      // camapp 3: the firmware's own 415 / 420
+    for (let n = 0; n < 8; n++) {
+      let did = false;
+      for (const [[name, , disp], o] of this.boot_objects()) {
+        const st = lab.sim.u32(o + RX_STATE);
+        if (st === 3) { this.dispatch(o, disp, EV_BOOT_DONE); this.log.push(['boot', `${name} ${h8(o)}: 415 -> state ${lab.sim.u32(o + RX_STATE)}`]); did = true; }
+        else if (st === 11 && name === 'Cab_CameraBase' && !this.shoot_mode) {
+          this.shoot_mode = true;
+          this.dispatch(o, disp, EV_SHOOT_MODE); this.log.push(['boot', `${name} ${h8(o)}: 420 -> state ${lab.sim.u32(o + RX_STATE)}`]); did = true;
+        }
+      }
+      if (!did) break;
+    }
+    const cat = this.boot_objects().find(([[name], o]) => name === 'CtgStl_StillImageShooting' && lab.sim.u32(o + RX_STATE) !== 3);
+    if (cat) this.boot_finished = true;
+  }
+  find_reactive() {
+    if (this.reactive !== null) return this.reactive;
+    const lab = this.s.lab, heap = lab.sim.read(HEAP, HEAP_END - HEAP);
+    const dv = new DataView(heap.buffer, heap.byteOffset, heap.byteLength);
+    for (let o = 0; o + 4 <= heap.length; o += 4) {
+      if (dv.getUint32(o, true) === SHOOT_REACTIVE_VT) return (this.reactive = HEAP + o);
+    }
+    throw new FirmwareError(`S-RELSEQ: the HLS shooting reactive (vtable ${h8(SHOOT_REACTIVE_VT)}) is not on the heap`);
+  }
+  post(name, param = 0) { this.post_all([[name, param]]); }
+  // S-RELSEQ's callbacks [name, param], posted one after another before one settle: the callbacks due at one lab time
+  // reach the application's queue together, as the modules' notifications would while it runs. E145's application
+  // defers the GUI's event 19 while its release runs, its state table answering it by posting it to itself again,
+  // until END_SHOOTING_PICTURE ends the state; posted only after END_EXPOSE's settle, that callback never came and
+  // the deferral spun (docs/model-survey.md finding 22)
+  post_all(list) {
+    const s = this.s, lab = s.lab;
+    for (const [name, param] of list) {
+      this.log.push(['cbs', `${name}(${param})`]);
+      if (Object.hasOwn(MOVIE_PHASE, name)) this.movie_phase = MOVIE_PHASE[name];
+      if (name === 'END_SHOOTING_PICTURE') this.native_shot_started = false;
+      this.posting_cbs = true;
+      try { lab.call(SHOOT_POST, { a0: this.find_reactive(), d0: CBS[name], d1: param }, null, null, 50000000); }
+      finally { this.posting_cbs = false; }
+    }
+    s.settle(`S-RELSEQ ${list.map(([name]) => name).join(', ')}`);
+    this.pump();
+    for (const [name] of list) {
+      if (name === 'START_RECVIEW' || name === 'END_RECVIEW') {
+        this.in_recview = name === 'START_RECVIEW';
+        s.scene_recview?.(this.in_recview);                                          // S-RECVIEW
+      }
+      if (name === 'END_SHOOTING_PICTURE') this.record_picture();
+    }
+  }
+  // S-CARD / S-RECFILE: the lab's picture of the current release, at S-RELSEQ's END_SHOOTING_PICTURE or, on
+  // S-TAKEPIC's native route, at the capture's end (takepic_capture)
+  record_picture() {
+    const s = this.s;
+    // S-CARD: the cards the picture goes to, by the firmware's save settings (the first slot's where the lab models
+    // one slot)
+    const to = s.storage?.f.slots ? this.record_cards() : { drives: [0], mode: 0 };
+    if (s.storage && !(to.drives.length && this.slot_mounted(to.drives[0]))) {   // S-CARD: no card mounted
+      this.log.push(['card', s.storage.f.slots ? `no card mounted in the slot the save settings name (mode ${to.mode}): no image, no file` : 'no card mounted: no image, no file']);
+      return;
+    }
+    // the camera's clock and the lens's focal length at the capture (S-PLAYSEQ's still information)
+    const img = { folder: CARD_FOLDER, number: this.images.length + 1, release: this.release, clock: this.clock(), focal_mm: this.lens_focal() };
+    this.images.push(img);
+    if (s.storage) {                                                               // S-RECFILE (storage.mjs)
+      const frame = s.picture_frame(this.views.get(img.release) ?? null);
+      img.file = s.storage.write_picture(jpegOfFrame(frame, this.play_native ? { dht: this.play_native.dht } : {}), to.drives, to.mode);   // A-JPEGDHT-1
+      img.folder = img.file.folder; img.number = img.file.number;                 // its DCF name's numbers
+      img.size = [frame[0], frame[1]];                                              // the JPEG's own size
+    }
+    this.log.push(['card', `image ${img.folder}-${String(img.number).padStart(4, '0')} saved`]);
+    if (img.file) this.log.push(['card', `file ${img.file.path}, ${img.file.size} bytes`]);
+  }
+  // S-TAKEPIC's native route: the capture of the held take-picture request starts (the release counted, S-RECVIEW
+  // keyed to the sequence's, the mechanism's count, the shutter's sound); it ends after the exposure time, as
+  // S-RELSEQ's END_SHOOTING_PICTURE did (I: TAKE's capture is not modelled)
+  takepic_start(why) {
+    const sc = this.s.scene, live = sc !== null && sc.liveview, now = this.s.lab.lab_time();
+    this.release += 1;
+    this.view_release = this.release;
+    this.log.push(['cbs', why]);
+    if (this.takepic_held) this.takepic_held.captured = true;
+    this.takepic_route = true;                                                     // S-RECVIEW keyed to the sequence's
+    this.s.mec?.step();                                                            // H-MECCOUNT: the mechanism counts it
+    const t = live ? SC.exposureOf(sc).shutter_s : DEFAULT_SHUTTER_S;
+    this.shutter_sound?.open(now);                                                 // S-SHUTTERSND: the exposure starts
+    this.takepic_due = now + t * 1e9;
+  }
+  // S-TAKEPIC's native route: the capture's end, due takepic_due: the shutter closes (S-SHUTTERSND), the lab's picture
+  // of the application's shot is recorded (H-SHOTALLOC takes the held request's shot), then TAKE_MAIN's reply and
+  // S-TAKECMPL's event. With no card mounted no shot is taken for a picture and the request stays held (logged)
+  takepic_capture(due) {
+    this.takepic_due = null;
+    this.shutter_sound?.close(due);
+    if (this.takepic_held?.native) return this.takepic_still_end();
+    this.log.push(['cbs', 'the capture\'s end (S-TAKEPIC\'s native route): the picture, then TAKE_MAIN\'s reply']);
+    this.record_picture();
+    if (this.takepic_held && !this.takepic_held.used) this.log.push(['takerdy', `the take-picture request of token ${h8(this.takepic_held.w[1])} stays held: no picture was recorded`]);
+    this.takepic_reply();
+  }
+  // S-TAKEPIC at StlTake (the still states): the capture's end: StlTake's capture events (take.mjs
+  // still_capture_end), on which TAKE_MAIN makes its fills of the shot's record (takepic, the lens fill, the third fill
+  // and its EXIF set) and replies to the take-picture request (takepic_still_reply)
+  takepic_still_end() {
+    this.log.push(['cbs', 'the capture\'s end (S-TAKEPIC at StlTake): the capture request\'s events']);
+    this.take.still_capture_end();
+    this.pump();
+  }
+  // S-TAKEPIC at StlTake: TAKE_MAIN's reply to the noted take-picture request (q its queue, words {status, token, word}
+  // as TAKE's reply function 0x50399c4f posts them), taken off by take.mjs: the lab's picture of the shot from the
+  // record TAKE_MAIN filled (H-SHOTALLOC takes the shot; rec.mjs exif_param reads the record as TAKE's fills left it),
+  // then the reply as TAKE_MAIN posted it. With no picture recorded (no card mounted) the reply stays held, as the
+  // held request stayed held on the old route (I: the picture's place between TAKE's fills and its reply)
+  takepic_still_reply(q, words) {
+    const held = this.takepic_held;
+    if (!held?.native || held.replied) throw new FirmwareError(`S-TAKEPIC: TAKE_MAIN's reply to queue ${q} with no open take-picture request of the still states`);
+    held.replied = true;
+    this.log.push(['cbs', `TAKE_MAIN's reply to the take-picture request of token ${h8(words[1])}: the lab's picture first (S-TAKEPIC)`]);
+    this.record_picture();
+    if (!held.used) { this.log.push(['takerdy', `the shot ${held.id} has no picture: TAKE_MAIN's reply stays held`]); return; }
+    this.takepic_held = null;
+    this.takepic_replies += 1;
+    this.takepic_shots?.add(held.id);                                              // S-TAKEFREE's shot
+    this.take.reply(q, words);
+  }
+  at(delay_ns, name, param = 0) { this.timed.push([this.s.lab.lab_time() + delay_ns, name, param]); this.timed.sort((a, b) => a[0] - b[0]); }
+  // S-RELSEQ retired (docs/hle-gaps/4.1.md 4.1.21): on S-TAKEPIC's native route (control camapp 3 with S-TAKERDY and
+  // S-TAKEPIC) the native sequence posts every callback of a release itself, from TAKE's and REC's events (S-AFRESULT,
+  // S-TAKERDY, S-TAKEPIC, S-TAKECMPL, S-TAKEFREE), and S-RELSEQ posts none: not at S1, not at S2, no movie
+  relseq_retired() { return !!this.takepic_on; }
+  // S-SEQSTANDBY: S-RELSEQ's release sequence at rest (STANDBY_GATE_RETURN's comment)
+  standby() { return !this.s.pressed.has('s1') && !this.s.pressed.has('s2') && !this.timed.length && (this.takepic_due ?? null) === null && this.recording === null; }
+  // HALF_AF: whether S1 runs an AF, by the sequence parts' own test of the focus mode with the body's ids (halfAfIds:
+  // E143, E146, E147; on a body without them always)
+  half_af(ids = halfAfIds()) {
+    if (!ids) return true;
+    const lab = this.s.lab, focus = lab.call(PROP_GET, { d0: ids.prop }, null, null, 20000).d0 & 0xFFFF;
+    if (focus === FOCUS_SAF) return ids.star.includes(lab.get(ids.store)) ? lab.get(ids.star_start) === 0 : lab.get(ids.saf) === 1;
+    return focus === FOCUS_CAF && lab.get(ids.caf) === 1;
+  }
+  // After the session's key step: the release sequence for the shutter stages that went down in it, and a recording
+  // started or ended by the application's RECORDING_MOVIE.
+  // shooting: whether the shooting service ran as the key went down (S1 in playback ends it and starts the service).
+  key(downs, rec_down = false, ups = [], shooting = this.shooting) {
+    const sc = this.s.scene, live = sc !== null && sc.liveview, s1_up = ups.includes('s1');
+    if (s1_up) this.af_lock('release');            // S-AFLOCK: also when S1 goes up in playback
+    if (s1_up) this.afstate_focus = false;         // S-AFRESULT's AF state: the result ends with the half press
+    if (!shooting) {                               // playback: the modules see no release
+      if (downs.length) this.log.push(['cbs', `${downs.join(', ')} down without the shooting service: no release`]);
+      downs = []; ups = [];
+    }
+    const afr = this.afresult_step;
+    this.afresult_step = null;
+    // whether the S1 runs an AF: on S-TAKEPIC's native route whether S-AFRESULT published TAKE_FOCUS's result in the
+    // step (the sequence's own focus-mode test, af_result), elsewhere HALF_AF's
+    if (downs.includes('s1')) this.s1_af = this.relseq_retired() ? afr !== null : this.half_af();
+    if (downs.includes('s1') && this.s1_af && afr !== null) {
+      // S-AFRESULT's native route (docs/hle-gaps/4.1.md 4.1.18): TAKE_FOCUS's AF result was published in the key's
+      // step and the sequence posts START_FOCUS and END_FOCUS itself; S-RELSEQ none
+      this.af_lock('ready');                                                         // S-AFLOCK (not under camapp 3)
+      if (afr.ok) this.af_lock('focus');
+      this.log.push(['cbs', 'S1 on S-AFRESULT\'s native route: no S-RELSEQ focus callbacks (the sequence posts its own)']);
+      if (afr.ok) this.af_upload(INDICATOR_FOCUS, [AF_FRAME]); else this.af_upload(INDICATOR_NO_FOCUS, []);   // S-AFOSD
+    } else if (downs.includes('s1') && this.relseq_retired()) {
+      // S-TAKEPIC's native route with no AF result in the key's step (docs/hle-gaps/4.1.md 4.1.21): the sequence asked
+      // no AF (its focus-mode test, no START_FOCUS) or made no take request (its S1 guard refused, or its through
+      // image had not started, 4.1.7), so no module has a focus to notify and the sequence posts what its own state
+      // gives; S-RELSEQ, retired on this route, posts nothing (S-AFLOCK is not installed under camapp 3)
+      this.log.push(['cbs', `S1 on S-TAKEPIC's native route with no AF result in the step (${this.native_cbs_step.has(CBS.START_FOCUS) ? 'no take-ready' : 'no START_FOCUS from the sequence'}): no S-RELSEQ callbacks (retired)`]);
+    } else if (downs.includes('s1') && !this.s1_af) {                                // HALF_AF: READY ends with no AF
+      this.af_lock('ready');
+      this.af_lock('finish');
+      this.log.push(['cbs', 'S1 with no half-press AF (the focus mode): no START_FOCUS, no END_FOCUS']);
+    } else if (downs.includes('s1')) {
+      this.af_lock('ready');                                                         // S-AFLOCK: the sequence's READY
+      if (relseq_skip_native(this.native_cbs_step, this.native_shot_started, 'START_FOCUS')) {
+        this.log.push(['cbs', 'START_FOCUS skipped: posted natively by the shooting sequence']);
+      } else this.post('START_FOCUS');
+      const ok = this.focus_ok();
+      if (ok) this.af_lock('focus');                                                 // S-AFLOCK: the AF lock
+      this.post('END_FOCUS', ok ? 1 : 0);
+      if (ok && this.af_stage === 'focus') this.af_lock_post(1);                      // S-AFLOCK: the AF lock's callback
+      if (ok) this.af_upload(INDICATOR_FOCUS, [AF_FRAME]); else this.af_upload(INDICATOR_NO_FOCUS, []);   // S-AFOSD
+    }
+    if (ups.includes('s1') && this.s1_af !== false) this.af_upload(0, []);            // none after an S1 with no AF
+    if (s1_up) this.s1_af = null;
+    if (downs.includes('s2') && this.takepic_held?.native) {
+      // the still states (take.mjs, 4.1.33): TAKE_MAIN took the request; the capture starts at StlTake's request
+      this.log.push(['cbs', 'S2 on the native route\'s still states: no S-RELSEQ callbacks; S-TAKEPIC\'s capture starts at StlTake\'s capture request']);
+    } else if (downs.includes('s2') && this.takepic_held && !this.takepic_held.used && this.takepic_due === null) {
+      // S-TAKEPIC's native route (docs/hle-gaps/4.1.md 4.1.17): the application sent the take-picture request in the
+      // key's step and S-TAKEPIC holds it; the sequence posts its own callbacks (START_EXPOSE at S2, END_EXPOSE on
+      // 790, the record's and END_SHOOTING_PICTURE at its standby), S-RELSEQ none
+      this.takepic_start('S2 on S-TAKEPIC\'s native route: no S-RELSEQ callbacks (the sequence posts its own)');
+      this.tick();
+    } else if (downs.includes('s2') && this.relseq_retired()) {
+      // S-TAKEPIC's native route with no take-picture request held for this S2 (docs/hle-gaps/4.1.md 4.1.21): the
+      // sequence sent TAKE no take-picture request in the step (or the last S2's capture is still due), so nothing is
+      // exposed and no module notifies a release; S-RELSEQ, retired on this route, posts nothing and the lab records
+      // no picture
+      this.log.push(['cbs', `S2 on S-TAKEPIC's native route without a take-picture request${this.takepic_due !== null ? ' (the last capture still due)' : ''}: no release, no S-RELSEQ callbacks (retired)`]);
+    } else if (downs.includes('s2')) {
+      this.release += 1;
+      this.view_release = this.release;
+      if (relseq_skip_native(this.native_cbs_step, this.native_shot_started, 'START_SHOOTING_PICTURE')) {
+        this.log.push(['cbs', 'START_SHOOTING_PICTURE skipped: posted natively by the shooting sequence']);
+      } else this.post('START_SHOOTING_PICTURE');
+      if (relseq_skip_native(this.native_cbs_step, this.native_shot_started, 'START_EXPOSE')) {
+        this.log.push(['cbs', 'START_EXPOSE skipped: posted natively by the shooting sequence']);
+      } else this.post('START_EXPOSE');
+      this.s.mec?.step();                                                          // H-MECCOUNT: the mechanism counts it
+      const t = live ? SC.exposureOf(sc).shutter_s : DEFAULT_SHUTTER_S;
+      this.shutter_sound?.open(this.s.lab.lab_time());                             // S-SHUTTERSND: the exposure starts
+      this.at(t * 1e9, 'END_EXPOSE');
+      this.at(t * 1e9, 'END_SHOOTING_PICTURE');
+      this.at(t * 1e9, 'START_RECVIEW');
+      this.at(t * 1e9 + RECVIEW_NS, 'END_RECVIEW');
+      this.at(t * 1e9 + RECVIEW_NS, 'START_THROUGH_IMAGE_PROCESS');
+      this.tick();
+    }
+    this.native_cbs_step.clear();
+    for (const f of this.funcs) this.log.push(['func', `function direct ${f}`]);
+    if (this.relseq_retired() && this.funcs.includes(FUNC_RECORDING_MOVIE)) {
+      // RECORDING_MOVIE on S-TAKEPIC's native route (docs/hle-gaps/4.1.md 4.1.21, 4.1.27): the application's
+      // own function direct, run natively beside the components' movie route (REC at the dial's Movie: MovieOn, the
+      // sequence's movie phases, 4.3.45). The movie key handler of the movie standby's table (0x51068c1c, reached
+      // from the key dispatch 0x5107e5ed) starts it when the key's events reach the application before the
+      // components' event 0x0300001b moves its table on; with the tasks' interrupts taken inside them (H-TASKPSW)
+      // they do (X). S-RELSEQ, retired on this route, posts nothing and keeps no recording time
+      this.log.push(['cbs', `RECORDING_MOVIE (function ${FUNC_RECORDING_MOVIE}) on S-TAKEPIC's native route: the components' movie route records, no S-RELSEQ callbacks (retired)`]);
+      this.funcs = [];
+      return;
+    }
+    if (this.recording !== null && (rec_down || this.funcs.includes(FUNC_RECORDING_MOVIE))) {
+      this.card_used_ms += Math.floor((this.s.lab.lab_time() - this.recording) / 1e6);
+      this.recording = null;                       // the movie key ends a recording (the application leaves it below)
+      this.timed = this.timed.filter(([, n]) => n !== 'UPDATE_SHOOTING_TIME');
+      for (const n of ['STOP_SHOOTING_MOVIE', 'END_RECORDING_MOVIE']) this.post(n);
+    } else if (this.funcs.includes(FUNC_RECORDING_MOVIE)) {
+      for (const n of ['START_READY_MOVIE', 'END_READY_MOVIE', 'START_SHOOTING_MOVIE', 'START_RECORDING_MOVIE']) this.post(n);
+      this.recording = this.s.lab.lab_time();
+      this.at(1e9, 'UPDATE_SHOOTING_TIME', 1);
+    }
+    this.funcs = [];
+  }
+  // After lab time passed (an idle slice, a step): the replies, and every timed post that is due; then, on a body whose
+  // chains sleep (src/fw/models.mjs chain_sleeps: E146, E147), H-CHAINREST through the chains those started.
+  tick() {
+    const d0 = this.delivered;
+    this.pump();
+    const t = this.s.lab.lab_time();
+    for (const [n, due] of [...this.long_timers].sort((a, b) => a[1] - b[1])) {
+      if (due > t) continue;
+      this.long_timers.delete(n);
+      this.delivered += 1;
+      this.log.push(['timer', `long timer ${h8(LONG_TIMER_EVENT | n)} ran out`]);
+      this.s.lab.call(MODULE_EVENT_PUBLISH, { d0: LONG_TIMER_EVENT | n, d1: 0 }, null, null, 50000000);
+      this.s.settle('S-LONGTIMER');
+      this.pump();
+    }
+    this.boot_done();
+    this.drain_cpu3();
+    // S-TAKEPIC's native route: a take-picture request held outside a shutter key's step, whose capture has not
+    // started (a touch release: the sequence's own S1 and S2, the take API's controls 0x20 and 0x40 and then
+    // takePicture's command 11, with no key down; docs/hle-gaps/4.3.md 4.3.40). The key step's own (S2) starts in
+    // key(), which runs before the step's tick
+    const held = this.takepic_held;
+    if (held && !held.native && !held.used && !held.captured && this.takepic_due === null) {
+      this.takepic_start('a take-picture request held with no S2 in its step (a touch release) on S-TAKEPIC\'s native route: its capture starts');
+    }
+    const now = this.s.lab.lab_time();
+    if (this.takepic_due !== null && this.takepic_due <= now) this.takepic_capture(this.takepic_due);   // S-TAKEPIC
+    if (this.recview_due !== null) {                                               // S-RECVIEW on the native route
+      const on = this.recview_due;
+      this.recview_due = null;
+      if (!on) this.takepic_route = false;
+      if (on !== this.recview_native) {
+        this.recview_native = on;
+        if (on) this.recview_native_holds += 1;
+        this.log.push(['cbs', `the sequence's ${on ? 'REQUEST_DISPLAY_RECVIEW' : 'END_RECVIEW'}: S-RECVIEW ${on ? 'holds the capture\'s frame' : 'ends'} (S-TAKEPIC's native route)`]);
+        this.s.scene_recview?.(on);
+      }
+    }
+    while (this.timed.length && this.timed[0][0] <= now) {
+      const due = this.timed[0][0], batch = [];
+      while (this.timed.length && this.timed[0][0] === due) batch.push(this.timed.shift());
+      this.delivered += batch.length;
+      if (this.shutter_sound && batch.some(([, name]) => name === 'END_EXPOSE')) this.shutter_sound.close(due);   // S-SHUTTERSND: it ends
+      this.post_all(batch.map(([, name, param]) => [name, param]));
+      for (const [, name, param] of batch) if (name === 'UPDATE_SHOOTING_TIME' && this.recording !== null) this.at(1e9, name, param + 1);
+    }
+    if (this.mdet) this.mdet.tick();                                                // S-TAKEMDET, S-TAKEFRAME's subject bit
+    else this.subject?.tick();                                                      // S-SUBJECT
+    // H-CHAINREST after the tick's deliveries (play.mjs chain_rest): each reply or post above ran its chain in a settle,
+    // at one lab time. On E143 a chain of the application's that a reply starts runs to its end in that settle (the
+    // next request's reply comes in the same pump); on E146 and E147 the touch driver's wake sleeps 1 ms inside it (the
+    // GUI's or an event task's draw: the panel's open, a gesture mask's set), so the settle ended with the task asleep
+    // and the chain's next request, and its reply, waited for the next tick: one hop of the chain per idle slice or step
+    // (X: under control camapp 3 with CPUs 2 and 3 native, TAKE's power-on through start after the start's step took
+    // about ten 100 ms slices on E146, one on E143; in one 6 s slice the shooting screen's last draw came at the next
+    // slice). So lab time runs on through those sleeps here as after the start's step, with the replies delivered
+    // after each 1 ms; where the rest ran, a DISPLAY vsync wait it ended in is settled on as a settle's would be
+    // (K-DISPVSYNC's rule (1), docs/hle-gaps/4.1.md 4.1.39)
+    if (this.delivered !== d0) {
+      const chain = this.s.chain_rest('tick');
+      if (chain.slices) this.s.vsync_rest('tick: H-CHAINREST');
+    }
+  }
+  // the static tasks with the application's event task entry
+  event_tids() { return [...this.s.lab.nk.tasks()].filter(([, [e]]) => e === CA_EVENT_TASK).map(([t]) => t); }
+  take_log() { const out = this.log; this.log = []; if (this.take) for (const [k, d] of this.take.take_log()) out.push([`take ${k}`, d]); return out; }
+  status() {
+    return { started: this.started, recview_pending: this.timed.some(([, n]) => n === 'END_RECVIEW'), pending: this.timed.map(([, n]) => n),
+      recording_s: this.recording === null ? null : +((this.s.lab.lab_time() - this.recording) / 1e9).toFixed(1),
+      card_used_s: +(this.card_used_ms / 1000).toFixed(1), card_images: this.card_images(),
+      components: this.native_tra ? (this.boot_finished ||= this.boot_objects().some(([[name], o]) => name === 'CtgStl_StillImageShooting' && this.s.lab.sim.u32(o + RX_STATE) !== 3)) : this.boot_finished,
+      ...(this.native_tra ? { native_tra: true } : {}),
+      reactive: this.reactive === null ? null : h8(this.reactive),
+      // the subject frames shown: from MDET's own table where MDET_DL runs (source 'mdet'), else S-SUBJECT's
+      ...(this.mdet?.used ? { subject: this.mdet.frames_status(), mdet: this.mdet.status() } : this.subject?.used ? { subject: this.subject.status() } : {}) };
+  }
+}
