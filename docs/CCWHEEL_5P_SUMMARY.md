@@ -39,6 +39,6 @@
 
 为什么本补丁的色轮外观不同于 OM-3（`E147`）的原版 Color Profile 色轮、反而很像 OM-1 原厂单色 Color Creator 色轮？核心原因是它由**固件自身两部分原生组件拼合**而成：
 
-1. **OM-3 新版色轮 UI 并未编入 OM-1 / OM-1 II**：如 [`COLORWHEEL_PORT_E146_PLAN.md`](./COLORWHEEL_PORT_E146_PLAN.md) 所验证，OM-3 上的独立 Color Profile 编辑器（类型键 `5440–5443` 与专用绘制逻辑）在 OM-1 / OM-1 II 中完全不存在。
+1. **OM-3 新版色轮 UI 并未编入 OM-1 / OM-1 II**：对 E147 与 E146 固件结构对比表明，OM-3 上的独立 Color Profile 编辑器（类型键 `5440–5443` 与专用绘制逻辑）在 OM-1 / OM-1 II 中完全不存在。
 2. **UI 外壳 + 贴图复用自 OM-1 原厂 `CC1` Color Creator**：外层直接使用原厂单色 Color Creator 页面壳子（`E14P` 控件 `5028` / `E143` 控件 `5027`），并将 `slot2_id_tab` 中全部 26 项 ID（`350` 色环底图、`351..362` 顶点圆点、`363..374` 彩色光标点、`375` 轴刻度点）映射复用自原厂 `CC1` 同一张 `atlas 0` 贴图图集，因此画风与原厂 Color Creator 保持一致。
 3. **12 边形矢量渲染唤醒自固件内沉睡的 PEN-F 血统 `CC2`（C3D 模式 9）**：OM-1 / OM-1 II 的 C3D OpenVG 引擎仍完整保留了源自早期 PEN-F 时代的 12 色区多边形色轮渲染器（`CC2` / `VARIOUS_DRAW` api 5），但原厂用开关屏蔽了它。补丁通过 `hookC3DAllow` 放行 C3D 模式 `9`、`vd_type0_to_api5` 将 `VARIOUS_DRAW` type `0` 指向 api `5`、`c3d_cc2_heap_21mb` 分配 21 MB C3D 堆，并以 `slot2_atlas_ptr` / `slot2_id_ptr` 回填图集索引，再叠加 1.5× 显示区域、灰色激活描边（`hookStrokePaint`）与 `0.20f` 中心填充透明度（`cc2_fill_alpha_020`），从而在不外挂第三方图像资源的前提下实现原生硬件加速渲染的 12 色区多边形色轮。

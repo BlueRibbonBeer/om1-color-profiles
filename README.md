@@ -1,6 +1,6 @@
 # OM-1 Color Mod & Firmware Research Workspace
 
-基于 **OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统）** 的固件逆向分析、**CCWheel-5P**（5 套独立 12 色区色彩配置）、**CCWheel-B**（单档 12 色区色轮）、色彩预设、对焦包围移植工具及 `om-emu` 模拟器工程集合。
+基于 **OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统）** 的 **CCWheel-5P**（5 套独立 12 色区色彩配置）、**CCWheel-B**（单档 12 色区色轮）纯 Python 固件注入工具及配套 `om-emu` 仿真环境。
 
 > **⚠️ 版权与固件说明**  
 > 本仓库 **不包含任何官方或修改后的相机固件二进制文件**（`.BIN` / `.bin` / NAND 解包镜像等已在 `.gitignore` 中排除）。  
@@ -115,19 +115,15 @@ python -u -I stage3-tools/ccwheel-5p/verify_ccwheel_5p.py 8923 <token> --phase2
 | --- | --- |
 | `patch_firmware.py` | **纯 Python 一键入口**：解扰校验基线 `.BIN`、注入补丁并封包导出 `DCOLYMP/E1439999.BIN` |
 | `AGENTS.md` / `CLAUDE.md` | Agent 执行守则（声明常规构建禁止擅自启动 `om-emu` 浪费 Token） |
-| `stage3-tools/ccwheel-5p/` | **核心成果：CCWheel-5P**（5 个独立 12 色区色彩配置模式：`21`、`54..56`、`57`，含 `prebuilt.json`、汇编源码与两阶段验证脚本） |
-| `stage3-tools/ccwheel-b/` | 单档原位增强版 **CCWheel-B**（含 `prebuilt.json`、汇编源码、构建与验证脚本） |
-| `docs/` | 设计规划、踩坑指南（`PITFALLS.md`）、[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md)、[`CCWHEEL_B_SUMMARY.md`](./docs/CCWHEEL_B_SUMMARY.md) 及移植报告 |
-| `stage0-tools/` | 阶段 0：函数扫描、交叉引用、`names-e146.tsv`、调试客户端 `omdbg.py`、工具链冒烟测试 |
-| `stage1-tools/` | 阶段 1：Hook 注入框架、通用校验脚本 `verify_a.py` 与构建基础 `build.py` |
-| `stage2-tools/` | 阶段 2：12 色区参数表 / 打包器 / Live View node 11 早期实验脚本 |
-| `stage3-tools/` | 阶段 3：CC2 原型（`cc2/`）、色轮诊断脚本、`ccwheel-b/` 及多配置版 `ccwheel-5p/` |
-| `cp2-tools/` | 通用 HTTP 调试客户端 `om.py`、按键/菜单驱动与仿真辅助脚本 |
-| `tools/` | 通用工具：`disasm/`（反汇编与表查找）、`color-profile/`（`e146_pmode_map.py` 等）、`focus-stacking/`、`e147-port/` |
+| `stage3-tools/ccwheel-5p/` | **核心成果：CCWheel-5P**（5 套独立 12 色区色彩配置：`21`、`54..56`、`57`，含 `prebuilt*.json`、汇编/链接源码与两阶段验证脚本） |
+| `stage3-tools/ccwheel-b/` | 单档原位增强版 **CCWheel-B**（含 `prebuilt*.json`、汇编/链接源码、构建与验证脚本） |
+| `tools/color-profile/` | 双血统 Picture Mode 参数表映射（`e143_pmode_map.py`、`e146_pmode_map.py`） |
+| `docs/` | 技术原理总结：[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md)、[`CCWHEEL_B_SUMMARY.md`](./docs/CCWHEEL_B_SUMMARY.md) |
+| `cp2-tools/` / `stage0-tools/` / `stage1-tools/` | `verify_ccwheel_*.py` 调用的最小仿真调试依赖（`om.py`、`omdbg.py`、`verify_a.py`） |
 | `emulator/om-emu/` | 上游 `flatpanda/om-emu` 完整可运行源码（commit `88e6502` + 已预打 `E14P` 支持补丁，不含官方固件目录） |
 | `emulator/patches/` | `om-emu-e14p-e147port.patch`（针对 `88e6502` 生成的参考 diff，已在 `emulator/om-emu/` 预应用） |
 
-> 注：`cp2-tools/` 与 `stage0-tools/` ~ `stage3-tools/` 保持与原工作区一致的一级目录命名，确保脚本内部相对导入（`../stage0-tools`、`../stage1-tools`、`../cp2-tools`、`tools/color-profile`）可直接生效。
+> 注：保留 `cp2-tools/`、`stage0-tools/`、`stage1-tools/`、`tools/color-profile/` 的精简一级路径，以确保核心构建与验证脚本中的相对导入可直接生效。
 
 ---
 

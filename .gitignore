@@ -12,10 +12,8 @@
 *.elf
 *.pyc
 __pycache__/
-stage*/build/
 stage3-tools/ccwheel-5p/build/
 stage3-tools/ccwheel-b/build/
-stage3-tools/cc2/build*/
 
 # Runtime outputs, emulator state & screenshots
 out-fs1/
