@@ -10,10 +10,10 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OMS = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(OMS, 'stage0-tools'))
-sys.path.insert(0, os.path.join(OMS, 'stage1-tools'))
+OMS = os.path.dirname(HERE)
+MOD_5P = os.path.join(OMS, 'mods', 'ccwheel-5p')
+sys.path.insert(0, MOD_5P)
+sys.path.insert(0, os.path.join(HERE, 'lib'))
 import build_ccwheel_5p as B5P
 import omdbg
 import verify_a as V
@@ -97,7 +97,7 @@ def s16(v):
 
 def labels():
     lab = {}
-    dis = os.path.join(HERE, 'build', 'ccwheel_5p.dis.txt')
+    dis = os.path.join(MOD_5P, 'build', 'ccwheel_5p.dis.txt')
     for m in re.finditer(r'^([0-9a-f]{8}) <([^>]+)>:\s*$', open(dis, encoding='utf-8').read(), re.M):
         lab.setdefault(m.group(2), int(m.group(1), 16))
     return lab

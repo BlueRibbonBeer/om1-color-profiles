@@ -9,9 +9,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OMS = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(OMS, 'stage0-tools'))
-sys.path.insert(0, os.path.join(OMS, 'stage1-tools'))
+OMS = os.path.dirname(HERE)
+MOD_B = os.path.join(OMS, 'mods', 'ccwheel-b')
+sys.path.insert(0, os.path.join(HERE, 'lib'))
 import omdbg
 import verify_a as V
 
@@ -50,7 +50,7 @@ def s16(v):
 
 def labels():
     lab = {}
-    dis = os.path.join(HERE, 'build', 'ccwheel_b.dis.txt')
+    dis = os.path.join(MOD_B, 'build', 'ccwheel_b.dis.txt')
     for m in re.finditer(r'^([0-9a-f]{8}) <([^>]+)>:\s*$', open(dis, encoding='utf-8').read(), re.M):
         lab.setdefault(m.group(2), int(m.group(1), 16))
     return lab
@@ -61,7 +61,7 @@ def main(argv):
     d = omdbg.Dbg(port, tok, 'e146')
     c = d.c
     L = labels()
-    bdir = os.path.join(HERE, 'build')
+    bdir = os.path.join(MOD_B, 'build')
     CAVE_PACK, CC2_FILL, CC2_SYNC = L['cave_pack'], L['cc2_fill'], L['cc2_sync']
     CAVE_MOD, CAVE_SET = L['cave_mod'], L['cave_set']
     GET_SPOOF = L['cave_get_spoof']

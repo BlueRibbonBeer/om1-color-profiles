@@ -171,7 +171,7 @@ def run_patch(args):
 
     variant = args.variant
     variant_us = variant.replace('-', '_')
-    vdir = os.path.join(REPO_ROOT, 'stage3-tools', variant)
+    vdir = os.path.join(REPO_ROOT, 'mods', variant)
     builder = load_module(f'build_{variant_us}', os.path.join(vdir, f'build_{variant_us}.py'))
     packer = load_module(f'pack_{variant_us}', os.path.join(vdir, f'pack_{variant_us}.py'))
 
@@ -254,7 +254,7 @@ def parse_args(argv=None):
     ap.add_argument(
         '--prebuilt',
         action='store_true',
-        help='Force using prebuilt JSON instead of stage3-tools/<variant>/build/*.bin',
+        help='Force using prebuilt JSON instead of mods/<variant>/build/*.bin',
     )
     return ap.parse_args(argv)
 

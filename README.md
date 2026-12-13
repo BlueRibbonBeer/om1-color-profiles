@@ -27,7 +27,7 @@
 
 终端用户及自动化 Agent 只需 **Python 3.8+（仅标准库，Windows / macOS / Linux 原生直接运行，零第三方依赖、不需要 WSL、不需要安装交叉编译器）**。
 
-仓库内已随附预编译的纯文本双血统 Hook 机器码清单（[`stage3-tools/ccwheel-5p/prebuilt.json`](./stage3-tools/ccwheel-5p/prebuilt.json)、[`stage3-tools/ccwheel-5p/prebuilt_e143.json`](./stage3-tools/ccwheel-5p/prebuilt_e143.json) 以及 [`stage3-tools/ccwheel-b/prebuilt.json`](./stage3-tools/ccwheel-b/prebuilt.json)、[`stage3-tools/ccwheel-b/prebuilt_e143.json`](./stage3-tools/ccwheel-b/prebuilt_e143.json)，仅含原创 Hook 字节码与重定位表，不含任何官方固件内容）。
+仓库内已随附预编译的纯文本双血统 Hook 机器码清单（[`mods/ccwheel-5p/prebuilt.json`](./mods/ccwheel-5p/prebuilt.json)、[`mods/ccwheel-5p/prebuilt_e143.json`](./mods/ccwheel-5p/prebuilt_e143.json) 以及 [`mods/ccwheel-b/prebuilt.json`](./mods/ccwheel-b/prebuilt.json)、[`mods/ccwheel-b/prebuilt_e143.json`](./mods/ccwheel-b/prebuilt_e143.json)，仅含原创 Hook 字节码与重定位表，不含任何官方固件内容）。
 
 ### 1. 构建 CCWheel-5P（推荐：5 套独立 12 色区色彩配置）
 ```bash
@@ -77,13 +77,13 @@ python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 ### 2. 重新汇编、注入与封包（CCWheel-5P / 双目标 `e14p | e143 | all`）
 ```bash
 # 1) 重新汇编 ccwheel_5p.s -> build/*.bin + symbols.txt，并自动同步 prebuilt.json 与 prebuilt_e143.json
-bash stage3-tools/ccwheel-5p/asm_ccwheel_5p.sh all   # 也支持单独传入 e14p 或 e143
+bash mods/ccwheel-5p/asm_ccwheel_5p.sh all   # 也支持单独传入 e14p 或 e143
 
 # 2) 构建主镜像（自动检测血统或通过 --target e14p|e143 指定）
-python stage3-tools/ccwheel-5p/build_ccwheel_5p.py --target auto --base <base-main.bin> --out <patched-main.bin>
+python mods/ccwheel-5p/build_ccwheel_5p.py --target auto --base <base-main.bin> --out <patched-main.bin>
 
 # 3) 打包刷机镜像与 SD 卡目录
-python stage3-tools/ccwheel-5p/pack_ccwheel_5p.py --template <path/to/BASE.BIN> --main <patched-main.bin>
+python mods/ccwheel-5p/pack_ccwheel_5p.py --template <path/to/BASE.BIN> --main <patched-main.bin>
 ```
 （构建 **CCWheel-B** 只需将上述路径中的 `ccwheel-5p` / `ccwheel_5p` 替换为 `ccwheel-b` / `ccwheel_b`；`asm_ccwheel_b.sh` 同样支持 `[e14p|e143|all]`。）
 
@@ -101,29 +101,46 @@ OM_FW_DIR=<fw-dir> OM_EMU_MODEL=E143 node emulator/om-emu/emu/bin/play.mjs \
   --debug-api --x-mutant no-host-check --nvram <nvram.json> --sec-ready
 
 # 运行两阶段自动化验证（verify_ccwheel_5p.py 会自动侦测 E14P / E143 与重定位偏移）：
-python -u -I stage3-tools/ccwheel-5p/verify_ccwheel_5p.py 8923 <token> --phase1
+python -u -I tests/verify_ccwheel_5p.py 8923 <token> --phase1
 # 断电保存 NVRAM 并用同一 NVRAM 文件冷重启后：
-python -u -I stage3-tools/ccwheel-5p/verify_ccwheel_5p.py 8923 <token> --phase2
+python -u -I tests/verify_ccwheel_5p.py 8923 <token> --phase2
 ```
-（Linux / WSL / macOS 也可直接用 [`stage3-tools/ccwheel-5p/wsl_play_5p.sh`](./stage3-tools/ccwheel-5p/wsl_play_5p.sh)，通过 `OM_EMU_MODEL=E143` 或 `E14P` 切换目标。）
+（Linux / WSL / macOS 也可直接用 [`tests/wsl_play_5p.sh`](./tests/wsl_play_5p.sh)，通过 `OM_EMU_MODEL=E143` 或 `E14P` 切换目标。）
 
 ---
 
 ## 目录结构
 
+```text
+om1-color-profiles/
+├── patch_firmware.py              # 用户纯 Python 一键入口
+├── README.md / AGENTS.md / CLAUDE.md / LICENSE / .gitignore
+├── mods/                          # 核心固件补丁
+│   ├── ccwheel-5p/                #   5 档独立 12 色区（.s / .ld / asm / build / pack / prebuilt*.json）
+│   ├── ccwheel-b/                 #   单档 12 色区（.s / .ld / asm / build / pack / prebuilt*.json）
+│   └── maps/                      #   e143_pmode_map.py、e146_pmode_map.py
+├── tests/                         # 模拟器自动化验证（仅限高阶玩家 / 开发者）
+│   ├── lib/                       #   om.py、omdbg.py、verify_a.py
+│   ├── verify_ccwheel_5p.py
+│   ├── verify_ccwheel_b.py
+│   └── wsl_play_5p.sh
+├── docs/                          # 技术原理解析（CCWHEEL_5P_SUMMARY.md、CCWHEEL_B_SUMMARY.md）
+└── emulator/                      # 完整 om-emu 模拟器（88e6502 + E14P 补丁，不含官方固件）
+    ├── om-emu/
+    └── patches/
+```
+
 | 目录 | 说明 |
 | --- | --- |
 | `patch_firmware.py` | **纯 Python 一键入口**：解扰校验基线 `.BIN`、注入补丁并封包导出 `DCOLYMP/E1439999.BIN` |
 | `AGENTS.md` / `CLAUDE.md` | Agent 执行守则（声明常规构建禁止擅自启动 `om-emu` 浪费 Token） |
-| `stage3-tools/ccwheel-5p/` | **核心成果：CCWheel-5P**（5 套独立 12 色区色彩配置：`21`、`54..56`、`57`，含 `prebuilt*.json`、汇编/链接源码与两阶段验证脚本） |
-| `stage3-tools/ccwheel-b/` | 单档原位增强版 **CCWheel-B**（含 `prebuilt*.json`、汇编/链接源码、构建与验证脚本） |
-| `tools/color-profile/` | 双血统 Picture Mode 参数表映射（`e143_pmode_map.py`、`e146_pmode_map.py`） |
+| `mods/ccwheel-5p/` | **核心成果：CCWheel-5P**（5 套独立 12 色区色彩配置：`21`、`54..56`、`57`，含 `prebuilt*.json`、汇编/链接源码与构建打包脚本） |
+| `mods/ccwheel-b/` | 单档原位增强版 **CCWheel-B**（含 `prebuilt*.json`、汇编/链接源码与构建打包脚本） |
+| `mods/maps/` | 双血统 Picture Mode 参数表映射（`e143_pmode_map.py`、`e146_pmode_map.py`） |
+| `tests/` | 模拟器自动化验证套件与辅助库（`verify_ccwheel_5p.py`、`verify_ccwheel_b.py`、`wsl_play_5p.sh`、`lib/`） |
 | `docs/` | 技术原理总结：[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md)、[`CCWHEEL_B_SUMMARY.md`](./docs/CCWHEEL_B_SUMMARY.md) |
-| `cp2-tools/` / `stage0-tools/` / `stage1-tools/` | `verify_ccwheel_*.py` 调用的最小仿真调试依赖（`om.py`、`omdbg.py`、`verify_a.py`） |
 | `emulator/om-emu/` | 上游 `flatpanda/om-emu` 完整可运行源码（commit `88e6502` + 已预打 `E14P` 支持补丁，不含官方固件目录） |
 | `emulator/patches/` | `om-emu-e14p-e147port.patch`（针对 `88e6502` 生成的参考 diff，已在 `emulator/om-emu/` 预应用） |
-
-> 注：保留 `cp2-tools/`、`stage0-tools/`、`stage1-tools/`、`tools/color-profile/` 的精简一级路径，以确保核心构建与验证脚本中的相对导入可直接生效。
 
 ---
 

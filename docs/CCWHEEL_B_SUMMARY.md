@@ -2,13 +2,13 @@
 
 **CCWheel-B** 在 OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统，均包含同源衍生改版自动重定位）原厂 **Color Creator（`111 = 21`）** 页面上实现 **12 色区独立饱和度编辑** 与 **原生 C3D 12 色区 OpenVG 多边形色轮**，同时向 Live View / 静态成片输出真实的多色区 `node 11` 参数。
 
-核心源码位于 [`stage3-tools/ccwheel-b/`](../stage3-tools/ccwheel-b/)：
-- [`ccwheel_b.s`](../stage3-tools/ccwheel-b/ccwheel_b.s) — MN10300 汇编 Hook 与代码洞（支持 `.ifdef TARGET_E143` 双目标；`E14P` 默认 `0x6030f05b`、`E143` 默认 `0x602f505b`）
-- [`ccwheel_b.ld`](../stage3-tools/ccwheel-b/ccwheel_b.ld) / [`ccwheel_b_e143.ld`](../stage3-tools/ccwheel-b/ccwheel_b_e143.ld) — 双目标链接脚本（11 个 Hook 段 + `.text`）
-- [`asm_ccwheel_b.sh`](../stage3-tools/ccwheel-b/asm_ccwheel_b.sh) — 使用 binutils 2.43 支持 `[e14p|e143|all]` 汇编并输出 `prebuilt.json` / `prebuilt_e143.json`
-- [`build_ccwheel_b.py`](../stage3-tools/ccwheel-b/build_ccwheel_b.py) — 自动检测血统并在空闲洞中动态重定位注入
-- [`pack_ccwheel_b.py`](../stage3-tools/ccwheel-b/pack_ccwheel_b.py) — 按 `OE` 加扰并计算 checksum，输出可刷机 `.BIN` 与 `to-card-ccwheel-b/DCOLYMP/E1439999.BIN`
-- [`verify_ccwheel_b.py`](../stage3-tools/ccwheel-b/verify_ccwheel_b.py) — `om-emu` 自动化验证套件
+核心源码位于 [`mods/ccwheel-b/`](../mods/ccwheel-b/)（验证脚本位于 [`tests/verify_ccwheel_b.py`](../tests/verify_ccwheel_b.py)）：
+- [`ccwheel_b.s`](../mods/ccwheel-b/ccwheel_b.s) — MN10300 汇编 Hook 与代码洞（支持 `.ifdef TARGET_E143` 双目标；`E14P` 默认 `0x6030f05b`、`E143` 默认 `0x602f505b`）
+- [`ccwheel_b.ld`](../mods/ccwheel-b/ccwheel_b.ld) / [`ccwheel_b_e143.ld`](../mods/ccwheel-b/ccwheel_b_e143.ld) — 双目标链接脚本（11 个 Hook 段 + `.text`）
+- [`asm_ccwheel_b.sh`](../mods/ccwheel-b/asm_ccwheel_b.sh) — 使用 binutils 2.43 支持 `[e14p|e143|all]` 汇编并输出 `prebuilt.json` / `prebuilt_e143.json`
+- [`build_ccwheel_b.py`](../mods/ccwheel-b/build_ccwheel_b.py) — 自动检测血统并在空闲洞中动态重定位注入
+- [`pack_ccwheel_b.py`](../mods/ccwheel-b/pack_ccwheel_b.py) — 按 `OE` 加扰并计算 checksum，输出可刷机 `.BIN` 与 `to-card-ccwheel-b/DCOLYMP/E1439999.BIN`
+- [`verify_ccwheel_b.py`](../tests/verify_ccwheel_b.py) — `om-emu` 自动化验证套件
 
 ---
 

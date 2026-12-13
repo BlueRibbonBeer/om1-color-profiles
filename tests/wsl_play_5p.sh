@@ -7,7 +7,7 @@ NVRAM="${3:?usage: $0 <port> <token> <nvram.json> [menu|boot]}"
 START_MODE="${4:-menu}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 EMU_DIR="${OM_EMU_DIR:-$REPO_ROOT/emulator/om-emu}"
 FW_DIR="${OM_FW_DIR:-$REPO_ROOT/out-fs1}"
 MAIN_BIN="${OM_MAIN_BIN:-$FW_DIR/e14p-ccwheel-5p-main.bin}"

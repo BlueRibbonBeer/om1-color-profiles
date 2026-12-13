@@ -1,4 +1,4 @@
-"""Client for an om-emu play server's live debug route (stage 0).  Thin wrapper over cp2-tools/om.py.
+"""Client for an om-emu play server's live debug route.  Thin wrapper over om.py.
 
     import omdbg; d = omdbg.Dbg(8903, 'cp8903')
     d.setting(111)                      -> value
@@ -13,7 +13,7 @@ import os
 import sys
 import urllib.error
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'cp2-tools'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import om                                    # noqa: E402
 
 GETTER = {'e143': 0x603e5bc8, 'e146': 0x603e63fb, 'e147': 0x603f0111}

@@ -15,7 +15,7 @@
 
 2. **Forbidden unless explicitly requested**:
    - **DO NOT** start `emulator/om-emu/`, `emu/bin/play.mjs`, `wsl_play_5p.sh`, or any Node.js server just to "double check" a `patch_firmware.py` build.
-   - **DO NOT** run `stage3-tools/ccwheel-5p/verify_ccwheel_5p.py`, `verify_ccwheel_b.py`, or any `om-emu` UI automation unprompted — running the emulator consumes large amounts of time and tokens for zero benefit on standard firmware builds.
+   - **DO NOT** run `tests/verify_ccwheel_5p.py`, `tests/verify_ccwheel_b.py`, or any `om-emu` UI automation unprompted — running the emulator consumes large amounts of time and tokens for zero benefit on standard firmware builds.
 
 3. **When emulator use IS appropriate (Advanced / Developers only)**:
    - The user explicitly asks to test in `om-emu`, OR

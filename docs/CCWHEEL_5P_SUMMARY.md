@@ -5,7 +5,7 @@
 > **⚠️ 血统兼容与双目标支持（`E14P` + 原厂 `E143` v1.9）**  
 > 本套补丁同时维护 **OM-1 II 移植版（`E146 -> E143` / `E14P`）** 与 **原厂 OM-1 v1.9（`E143`）** 两套完整的 Hook / PM 表 / C3D 映射表（均为容器头 `OE\x14\x30`、Block 0 长度 `33,554,368` 字节）：
 > - **`e14p` 基线及衍生固件**：标准移植基线（`9c43cf0ff5ef7a97...`）以及同源衍生改版（如 `E1439999.BIN`），加载 `prebuilt.json`。
-> - **`e143` 基线及衍生固件**：原厂 OM-1 v1.9（`7f791611580925f3...`）以及同源衍生改版（如 `OLY_E_143_1900_0000_0000_EDIT.BIN`），加载 `prebuilt_e143.json` 与 `tools/color-profile/e143_pmode_map.py`。
+> - **`e143` 基线及衍生固件**：原厂 OM-1 v1.9（`7f791611580925f3...`）以及同源衍生改版（如 `OLY_E_143_1900_0000_0000_EDIT.BIN`），加载 `prebuilt_e143.json` 与 [`mods/maps/e143_pmode_map.py`](../mods/maps/e143_pmode_map.py)。
 > - 两类血统下的衍生固件均由纯 Python 构建器自动探测连续空闲 `0xFF` ROM 空间，结合各自 `prebuilt*.json` 的 ELF 重定位元数据完成 `.text` 代码洞与 `DATA_CAVE` 的动态重定位及 `PM_PAGE` 描述符同步；原厂 OM-1 II (`E146`) 及存在 Hook 冲突的镜像仍会被严格拦截。
 
 ---
@@ -31,7 +31,7 @@
 5. **15 个 Hook、双目标构建与 `om-emu` 两阶段验证**：
    - 在 `CCWheel-B` 12 个 Hook 基础上新增 `hookRefresh`、`hookPostWrite` 与 `hookCtor5028`（`E14P`: `0x603f6932` / `0x603e7f33` / `0x611aed43`，`E143`: `0x603fa861` / `0x603e7588` / `0x611a0348`）。
    - `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
-   - 使用 [`verify_ccwheel_5p.py`](../stage3-tools/ccwheel-5p/verify_ccwheel_5p.py) 已在 `om-emu` 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均全部通过 `--phase1` 与冷启动 `--phase2` 实机仿真测试。
+   - 使用 [`tests/verify_ccwheel_5p.py`](../tests/verify_ccwheel_5p.py) 已在 `om-emu` 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均全部通过 `--phase1` 与冷启动 `--phase2` 实机仿真测试。
 
 ---
 

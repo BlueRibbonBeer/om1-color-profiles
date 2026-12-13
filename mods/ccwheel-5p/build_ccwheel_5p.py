@@ -23,7 +23,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 OMS = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, OMS)
-sys.path.insert(0, os.path.join(OMS, 'tools', 'color-profile'))
+sys.path.insert(0, os.path.join(OMS, 'mods', 'maps'))
 
 SRC = os.path.join(OMS, 'out-fs1', 'e14p-base-main.bin')
 DST = os.path.join(OMS, 'out-fs1', 'e14p-ccwheel-5p-main.bin')
