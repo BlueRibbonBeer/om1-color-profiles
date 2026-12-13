@@ -23,6 +23,7 @@ if [ "$START_MODE" = "boot" ]; then
   EXTRA=""
 fi
 
-OM_FW_DIR="$FW_DIR" OM_EMU_MODEL=E14P OM_EMU_PLAY_TOKEN="$TOK" \
+MODEL="${OM_EMU_MODEL:-E14P}"
+OM_FW_DIR="$FW_DIR" OM_EMU_MODEL="$MODEL" OM_EMU_PLAY_TOKEN="$TOK" \
   exec node emu/bin/play.mjs --port "$PORT" --main "$MAIN_BIN" $EXTRA \
   --debug-api --x-mutant no-host-check --nvram "$NVRAM" --sec-ready

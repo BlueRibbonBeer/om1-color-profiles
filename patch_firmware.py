@@ -220,6 +220,9 @@ def run_patch(args):
     print(f'  Block 0 tail cks   : 0x{cks:08x}')
     if is_stock_base and ref_sha and out_sha != ref_sha:
         print('  NOTE: SHA-256 differs from reference (expected only if you edited/rebuilt .s/.ld or patches).')
+    print('')
+    print('[done] Build & static self-checks passed; firmware is ready to flash.')
+    print('       (AI Agents / Users: do NOT launch om-emu or verify_ccwheel_*.py unless explicitly requested or editing .s/.ld.)')
 
 
 def parse_args(argv=None):

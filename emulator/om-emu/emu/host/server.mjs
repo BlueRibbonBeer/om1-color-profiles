@@ -123,6 +123,7 @@ export function createPlayServer(api, { onBug } = {}) {
         res.end(r.body);
       };
       const failed = (e) => {
+        try { process.stderr.write(String(e && e.stack || e) + String.fromCharCode(10)); } catch {}
         if (e instanceof LabError) handleError(e, req.socket);
         else onBug?.(e);
         res.destroy();

@@ -33,6 +33,7 @@ nvram*.json
 emulator/om-emu/fw/
 emulator/om-emu/unpacked/
 emulator/om-emu/out/
+emulator/om-emu/emu/out/
 emulator/om-emu/node_modules/
 
 # OS / editor noise
