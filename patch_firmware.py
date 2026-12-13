@@ -161,11 +161,21 @@ def run_patch(args):
         print(f'[done] extracted base main block -> {base_out}')
         return
 
-    variant = 'ccwheel-5p'
-    variant_us = variant.replace('-', '_')
-    vdir = os.path.join(REPO_ROOT, 'mods', variant)
-    builder = load_module(f'build_{variant_us}', os.path.join(vdir, f'build_{variant_us}.py'))
-    packer = load_module(f'pack_{variant_us}', os.path.join(vdir, f'pack_{variant_us}.py'))
+    use_ccwheel = not args.no_ccwheel
+    use_crop = not args.no_crop
+    if not use_ccwheel and not use_crop:
+        raise SystemExit('ERROR: Cannot disable both --no-ccwheel and --no-crop; nothing to patch.')
+
+    if use_ccwheel and use_crop:
+        variant = 'ccwheel-5p-crop'
+    elif use_ccwheel:
+        variant = 'ccwheel-5p'
+    else:
+        variant = 'crop-modes'
+
+    cc_dir = os.path.join(REPO_ROOT, 'mods', 'ccwheel-5p')
+    builder = load_module('build_ccwheel_5p', os.path.join(cc_dir, 'build_ccwheel_5p.py'))
+    packer = load_module('pack_ccwheel_5p', os.path.join(cc_dir, 'pack_ccwheel_5p.py'))
 
     if lineage == 'e14p':
         main_out = os.path.join(out_dir, f'e14p-{variant}-main.bin')
@@ -180,13 +190,29 @@ def run_patch(args):
         with open(base_path, 'wb') as f:
             f.write(dec_bytes)
         print(f'[info] kept base main block -> {base_path}')
-        builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
-    else:
-        with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
-            base_path = os.path.join(tmpdir, f'{lineage}-base-main.bin')
-            with open(base_path, 'wb') as f:
-                f.write(dec_bytes)
+        if use_ccwheel:
             builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
+        else:
+            with open(main_out, 'wb') as f:
+                f.write(dec_bytes)
+    else:
+        if use_ccwheel:
+            with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
+                base_path = os.path.join(tmpdir, f'{lineage}-base-main.bin')
+                with open(base_path, 'wb') as f:
+                    f.write(dec_bytes)
+                builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
+        else:
+            with open(main_out, 'wb') as f:
+                f.write(dec_bytes)
+
+    if use_crop:
+        crop_mod = load_module('build_crop_modes', os.path.join(REPO_ROOT, 'mods', 'crop-modes', 'build_crop_modes.py'))
+        with open(main_out, 'rb') as f:
+            patched_bytes = f.read()
+        patched_bytes = crop_mod.apply_crop_modes(patched_bytes, lineage)
+        with open(main_out, 'wb') as f:
+            f.write(patched_bytes)
 
     _, _, out_sha, cks = packer.main(
         tpl_path=input_bin,
@@ -231,6 +257,16 @@ def parse_args(argv=None):
         '--prebuilt',
         action='store_true',
         help='Force using prebuilt JSON instead of mods/ccwheel-5p/build/*.bin',
+    )
+    ap.add_argument(
+        '--no-ccwheel',
+        action='store_true',
+        help='Skip applying CCWheel-5P (5-profile 12-zone color wheel)',
+    )
+    ap.add_argument(
+        '--no-crop',
+        action='store_true',
+        help='Skip applying crop modes (5:4, XPan 65:24, 21:9 + live view frame lines)',
     )
     return ap.parse_args(argv)
 

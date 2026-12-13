@@ -1,6 +1,8 @@
-# OM-1 Color Mod & Firmware Research Workspace
+# OM-1 Studio Mod (CCWheel-5P + Crop Modes) & Firmware Research Workspace
 
-基于 **OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统）** 的 **CCWheel-5P**（5 套独立 12 色区色彩配置）纯 Python 固件注入工具及配套 `om-emu` 仿真环境。
+基于 **OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统）** 的纯 Python 固件功能注入工具及配套 `om-emu` 仿真环境，支持以下两大核心模块（可独立开启或组合）：
+- **CCWheel-5P**：5 套独立 12 色区色彩配置（`21`、`54..56`、`57`）与 1.5× OpenVG 色轮渲染。
+- **Crop Modes（画幅扩展）**：新增 **5:4**、**XPan (65:24)**、**21:9** 三种画幅模式，含菜单/SCP 图标与文字、尺寸表、对焦点阵/放大适配及**实时取景框线（Live View Frame Lines）**。
 
 > **⚠️ 版权与固件说明**  
 > 本仓库 **不包含任何官方或修改后的相机固件二进制文件**（`.BIN` / `.bin` / NAND 解包镜像等已在 `.gitignore` 中排除）。  
@@ -29,23 +31,31 @@
 
 仓库内已随附预编译的纯文本双血统 Hook 机器码清单（[`mods/ccwheel-5p/prebuilt.json`](./mods/ccwheel-5p/prebuilt.json) 与 [`mods/ccwheel-5p/prebuilt_e143.json`](./mods/ccwheel-5p/prebuilt_e143.json)，仅含原创 Hook 字节码与重定位表，不含任何官方固件内容）。
 
-### 1. 构建 CCWheel-5P（5 套独立 12 色区色彩配置）
+### 1. 构建固件（默认同时注入 CCWheel-5P + Crop Modes，支持单选）
 ```bash
 # 支持任意 E14P / E143 官方基线或衍生改版 .BIN，程序会自动识别血统并注入
 python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
+
+# 仅注入 CCWheel-5P（跳过画幅扩展）
+python patch_firmware.py <path/to/firmware.BIN> --no-crop
+
+# 仅注入 Crop Modes（跳过 CCWheel-5P）
+python patch_firmware.py <path/to/firmware.BIN> --no-ccwheel
 ```
 可选参数：
+- `--no-ccwheel`：跳过 `CCWheel-5P`（仅保留画幅模式与实时取景框线）
+- `--no-crop`：跳过 `Crop Modes`（仅保留 5 档 12 色区色轮）
 - `--out-dir <dir>`：指定输出目录（默认写入 `./out-fs1`）
 - `--extract-only`：仅解扰并校验 Block 0，导出 `<lineage>-base-main.bin`（供开发或 `om-emu` 使用）
 - `--keep-base`：构建完成后在输出目录保留 `<lineage>-base-main.bin`
 
 ### 2. 输出文件
-运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成刷机镜像（无论官方基线还是衍生改版，均会自动完成重定位与 Block 0 完整性校验后直接打包）：
+运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成刷机镜像（`<variant>` 按启用模块自动命名为 `ccwheel-5p-crop`、`ccwheel-5p` 或 `crop-modes`）：
 
 | 血统 | 输出刷机文件 / SD 卡目录文件 |
 | --- | --- |
-| `e14p`（OM-1 II 移植版） | `E1431900-fs1-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` |
-| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` |
+| `e14p`（OM-1 II 移植版） | `E1431900-fs1-<variant>.BIN`<br>`to-card-<variant>/DCOLYMP/E1439999.BIN` |
+| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-<variant>.BIN`<br>`to-card-<variant>/DCOLYMP/E1439999.BIN` |
 
 将生成的 `DCOLYMP/` 文件夹复制到格式化后的 SD 卡根目录即可按常规方式刷机。
 
@@ -113,6 +123,7 @@ om1-color-profiles/
 ├── README.md / AGENTS.md / CLAUDE.md / LICENSE / .gitignore
 ├── mods/                          # 核心固件补丁
 │   ├── ccwheel-5p/                #   5 档独立 12 色区（.s / .ld / asm / build / pack / prebuilt*.json）
+│   ├── crop-modes/                #   5:4 / XPan (65:24) / 21:9 画幅与实时取景框线（纯 Python 汇编与注入）
 │   └── maps/                      #   e143_pmode_map.py、e146_pmode_map.py
 ├── tests/                         # 模拟器自动化验证（仅限高阶玩家 / 开发者）
 │   ├── lib/                       #   om.py、omdbg.py、verify_a.py
@@ -129,6 +140,7 @@ om1-color-profiles/
 | `patch_firmware.py` | **纯 Python 一键入口**：解扰校验基线 `.BIN`、注入补丁并封包导出 `DCOLYMP/E1439999.BIN` |
 | `AGENTS.md` / `CLAUDE.md` | Agent 执行守则（声明常规构建禁止擅自启动 `om-emu` 浪费 Token） |
 | `mods/ccwheel-5p/` | **核心成果：CCWheel-5P**（5 套独立 12 色区色彩配置：`21`、`54..56`、`57`，含 `prebuilt*.json`、汇编/链接源码与构建打包脚本） |
+| `mods/crop-modes/` | **核心成果：Crop Modes**（`5:4`、`XPan 65:24`、`21:9` 画幅扩展与实时取景框线，含纯 Python MN10300 汇编器、预渲染图标及双血统注入脚本） |
 | `mods/maps/` | 双血统 Picture Mode 参数表映射（`e143_pmode_map.py`、`e146_pmode_map.py`） |
 | `tests/` | 模拟器自动化验证套件与辅助库（`verify_ccwheel_5p.py`、`wsl_play_5p.sh`、`lib/`） |
 | `docs/` | 技术原理总结：[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md) |
