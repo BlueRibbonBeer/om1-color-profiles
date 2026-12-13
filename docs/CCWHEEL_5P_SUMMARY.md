@@ -1,6 +1,6 @@
 # CCWheel-5P 技术总结
 
-**CCWheel-5P** 在 [`CCWheel-B`](./CCWHEEL_B_SUMMARY.md) 的基础上，将 **12 色区独立饱和度 + 1.5× 原生 C3D OpenVG 色轮 + 实时 Live View / 成片 `node 11`** 从单一的 `Color Creator (21)` 扩展为 **5 套完全独立的色彩配置模式**，每套配置均拥有独立的 12 色区饱和度、锐度（`7`）、对比度（`8`）、单档重置与断电 NVRAM 持久化能力。
+**CCWheel-5P** 在 OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统，均含衍生改版自动重定位）上实现 **5 套完全独立的 12 色区色彩配置模式**，配备 **1.5× 原生 C3D OpenVG 多边形色轮**、**实时 Live View / 成片 `node 11`**、每套配置独立的 12 色区饱和度、锐度（`7`）、对比度（`8`）、长按 OK 单档 12 色归零与断电 NVRAM 持久化能力。
 
 > **⚠️ 血统兼容与双目标支持（`E14P` + 原厂 `E143` v1.9）**  
 > 本套补丁同时维护 **OM-1 II 移植版（`E146 -> E143` / `E14P`）** 与 **原厂 OM-1 v1.9（`E143`）** 两套完整的 Hook / PM 表 / C3D 映射表（均为容器头 `OE\x14\x30`、Block 0 长度 `33,554,368` 字节）：
@@ -28,10 +28,30 @@
    - `E14P`：`stub_color5p` 边栏行 `{111, 7, 8, 5028}`（4 项），默认数据洞起点 `0x603106e0`，`END1 = 0x6030d000`。
    - `E143` v1.9：由于原厂 Color Creator 轮盘控件 ID 为 `5027`（`0x13a3`）且前移，汇编按 `.ifdef TARGET_E143` 切换为 `{111, 7, 8, 5027}`；默认 `.text` 代码洞位于 `0x602f505b`（2,785 字节），默认数据洞位于 `0x602f6800`（`END1 = 0x602f5000`）。
    - 两套血统的锐度与对比度表、`tabB`/`tabC` 均放在对应的数据洞内，并对 `903..908` 与 `968..973` 做 H3 拨轮方向反转。
-5. **15 个 Hook、双目标构建与 `om-emu` 两阶段验证**：
-   - 在 `CCWheel-B` 12 个 Hook 基础上新增 `hookRefresh`、`hookPostWrite` 与 `hookCtor5028`（`E14P`: `0x603f6932` / `0x603e7f33` / `0x611aed43`，`E143`: `0x603fa861` / `0x603e7588` / `0x611a0348`）。
-   - `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
+5. **15 个 Hook、关键 C3D/UI 数据补丁与双目标构建**：
+   - 汇编 `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
+   - 关键 C3D/UI 数据补丁（[`build_ccwheel_5p.py`](../mods/ccwheel-5p/build_ccwheel_5p.py)）：回填 Slot 2 图集与 ID 表指针（`slot2_atlas_ptr` / `slot2_id_ptr`）、对齐 `wheel_x/y` (`12.0f`) / `tick_x/y` (`-8.0f`) / `dot_x/y` (`-16.0f`)、将 `VARIOUS_DRAW` type 0 切换至 api 5（`vd_type0_to_api5`）、分配 21 MB C3D 堆（`c3d_cc2_heap_21mb`）、清除 ISP `node 11` bit 19 约束（`isp_n11_no_bit19`）、将填充透明度调整为 `0.20f`（`cc2_fill_alpha_020`）、将 LCD/EVF `m0/m4/m5/m6` 显示区域放大约 1.5×，并将色轮页/拍摄条/Live Info 的 12 色区“Color + 色块”表统一为 `[2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]`。
    - 使用 [`tests/verify_ccwheel_5p.py`](../tests/verify_ccwheel_5p.py) 已在 `om-emu` 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均全部通过 `--phase1` 与冷启动 `--phase2` 实机仿真测试。
+
+### 15 个 Hook 点总览（`E14P` / `E143`）
+
+| Hook 符号 | `E14P` 地址 | `E143` 地址 | 作用 |
+| --- | --- | --- | --- |
+| `hookC3DAllow` | `0x61048dc5` | `0x6103eab1` | 放行 `cc2`（C3D 模式 9）加载色轮实例 |
+| `hookVDPack` | `0x60b129df` | `0x60b075c5` | C3D `VARIOUS_DRAW` 打包分支 1：填充 13 个色区顶点状态并记录 `cm_node11` |
+| `hookVDPack2` | `0x60cc23fe` | `0x60cb3a74` | C3D `VARIOUS_DRAW` 打包分支 2：消除拍完照后的色轮彩块闪烁 |
+| `hookStrokePaint` | `0x61046648` | `0x6103c54e` | 将当前色轮激活描边色覆盖为灰色 `(0.60f, 0.60f, 0.60f, 0.85f)` |
+| `hookP` | `0x60540c39` | `0x6056398e` | `node 11` 打包入口（`cave_pack` -> `cc2_fill`），写入 12 色区饱和度并同步显示 |
+| `hookM` | `0x60ba9c4f` | `0x60b9ce94` | `node 11` 实时预览入口（`cave_mod` -> `cc2_fill`），过滤伪 `hookM(111, 21)` |
+| `hookS` | `0x6006356f` | `0x60062968` | `PSET` 写入保护（`cave_set`）：将外部/开机残留 `node 9` 提升为 `node 11` 并钳位 |
+| `hookG` | `0x60063401` | `0x600627fa` | `PGET` 读取映射（`cave_get`）：界面层返回兼容色相，其他读取方返回真实 `node 11`（含冷启动水合） |
+| `hookWDec` | `0x611a4a6f` | `0x61195a51` | 色相拨轮逆时针每格步进 1 个色区（12 色区顺滑切格） |
+| `hookWInc` | `0x611a4ae6` | `0x61195ac8` | 色相拨轮顺时针每格步进 1 个色区 |
+| `hookLVZones` | `0x6045f8ab` | `0x604681b8` | Live View 色区更新同步至 `cc2_fill`（ISP 读取端保持原生以接收真实 `node 11`） |
+| `hookReset` | `0x611a91b2` | `0x6119a120` | Color Creator 长按 OK 重置（`cave_reset`）：仅归零当前档位 12 色区 |
+| `hookRefresh` | `0x603f6932` | `0x603fa861` | 模式刷新尾部：按当前 5 档槽位同步锐度、对比度与 12 色区状态 |
+| `hookPostWrite` | `0x603e7f33` | `0x603e7588` | 设置写后分发：维护 5 档配置切换与持久化写入 |
+| `hookCtor5028` | `0x611aed43` | `0x611a0348` | 保护 `5028`/`5027` 轮盘构造器不覆盖当前 `111` 档位（保留 `21` 或 `54..57`） |
 
 ---
 

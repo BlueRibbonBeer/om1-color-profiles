@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command pure-Python patcher & repacker for CCWheel-5P / CCWheel-B.
+"""One-command pure-Python patcher & repacker for CCWheel-5P (5-profile 12-zone color wheel).
 
 Requires only Python 3.8+ standard library (Windows / macOS / Linux, zero WSL).
 Supports both:
@@ -49,9 +49,7 @@ LINEAGES = {
 
 EXPECTED_OUT_SHA = {
     ('e14p', 'ccwheel-5p'): 'd6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58',
-    ('e14p', 'ccwheel-b'):  '6204ef3070056bb42a521f78ccdd4d3f96a44eff7b4e907e1191f88a30267b12',
     ('e143', 'ccwheel-5p'): '4b5d1cf3cf1b1495880a6d0a935ae51beb45baf1e4d27b96d429710a44659139',
-    ('e143', 'ccwheel-b'):  '978c3c820f2fb5308384aee0b9d5ad9b4da1286be51f733372de0c029a27e4cc',
 }
 
 
@@ -169,7 +167,7 @@ def run_patch(args):
         print(f'[done] extracted base main block -> {base_out}')
         return
 
-    variant = args.variant
+    variant = 'ccwheel-5p'
     variant_us = variant.replace('-', '_')
     vdir = os.path.join(REPO_ROOT, 'mods', variant)
     builder = load_module(f'build_{variant_us}', os.path.join(vdir, f'build_{variant_us}.py'))
@@ -222,20 +220,14 @@ def run_patch(args):
         print('  NOTE: SHA-256 differs from reference (expected only if you edited/rebuilt .s/.ld or patches).')
     print('')
     print('[done] Build & static self-checks passed; firmware is ready to flash.')
-    print('       (AI Agents / Users: do NOT launch om-emu or verify_ccwheel_*.py unless explicitly requested or editing .s/.ld.)')
+    print('       (AI Agents / Users: do NOT launch om-emu or verify_ccwheel_5p.py unless explicitly requested or editing .s/.ld.)')
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(
-        description='Pure-Python OM-1 (E143 v1.9 / E14P ported base & derivatives) CCWheel-5P / CCWheel-B firmware patcher.'
+        description='Pure-Python OM-1 (E143 v1.9 / E14P ported base & derivatives) CCWheel-5P (5-profile 12-zone) firmware patcher.'
     )
     ap.add_argument('input_bin', help='Path to baseline or derivative firmware container (.BIN)')
-    ap.add_argument(
-        '--variant',
-        choices=('ccwheel-5p', 'ccwheel-b'),
-        default='ccwheel-5p',
-        help='Firmware mod variant to build (default: ccwheel-5p)',
-    )
     ap.add_argument(
         '--out-dir',
         default=os.path.join(REPO_ROOT, 'out-fs1'),
@@ -254,7 +246,7 @@ def parse_args(argv=None):
     ap.add_argument(
         '--prebuilt',
         action='store_true',
-        help='Force using prebuilt JSON instead of mods/<variant>/build/*.bin',
+        help='Force using prebuilt JSON instead of mods/ccwheel-5p/build/*.bin',
     )
     return ap.parse_args(argv)
 

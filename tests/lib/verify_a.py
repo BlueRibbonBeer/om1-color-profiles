@@ -1,4 +1,4 @@
-"""Minimal om-emu navigation & settings helper shared by verify_ccwheel_5p.py and verify_ccwheel_b.py."""
+"""Minimal om-emu navigation & settings helper used by verify_ccwheel_5p.py."""
 import os
 import sys
 import time

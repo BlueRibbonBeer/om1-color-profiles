@@ -13,7 +13,6 @@
 *.pyc
 __pycache__/
 mods/ccwheel-5p/build/
-mods/ccwheel-b/build/
 
 # Runtime outputs, emulator state & screenshots
 out-fs1/
