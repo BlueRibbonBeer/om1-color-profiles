@@ -32,3 +32,13 @@
    - 在 `CCWheel-B` 12 个 Hook 基础上新增 `hookRefresh`、`hookPostWrite` 与 `hookCtor5028`（`E14P`: `0x603f6932` / `0x603e7f33` / `0x611aed43`，`E143`: `0x603fa861` / `0x603e7588` / `0x611a0348`）。
    - `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
    - 使用 [`verify_ccwheel_5p.py`](../stage3-tools/ccwheel-5p/verify_ccwheel_5p.py) 已在 `om-emu` 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均全部通过 `--phase1` 与冷启动 `--phase2` 实机仿真测试。
+
+---
+
+## 色轮渲染原理与 OM-3 的区别
+
+为什么本补丁的色轮外观不同于 OM-3（`E147`）的原版 Color Profile 色轮、反而很像 OM-1 原厂单色 Color Creator 色轮？核心原因是它由**固件自身两部分原生组件拼合**而成：
+
+1. **OM-3 新版色轮 UI 并未编入 OM-1 / OM-1 II**：如 [`COLORWHEEL_PORT_E146_PLAN.md`](./COLORWHEEL_PORT_E146_PLAN.md) 所验证，OM-3 上的独立 Color Profile 编辑器（类型键 `5440–5443` 与专用绘制逻辑）在 OM-1 / OM-1 II 中完全不存在。
+2. **UI 外壳 + 贴图复用自 OM-1 原厂 `CC1` Color Creator**：外层直接使用原厂单色 Color Creator 页面壳子（`E14P` 控件 `5028` / `E143` 控件 `5027`），并将 `slot2_id_tab` 中全部 26 项 ID（`350` 色环底图、`351..362` 顶点圆点、`363..374` 彩色光标点、`375` 轴刻度点）映射复用自原厂 `CC1` 同一张 `atlas 0` 贴图图集，因此画风与原厂 Color Creator 保持一致。
+3. **12 边形矢量渲染唤醒自固件内沉睡的 PEN-F 血统 `CC2`（C3D 模式 9）**：OM-1 / OM-1 II 的 C3D OpenVG 引擎仍完整保留了源自早期 PEN-F 时代的 12 色区多边形色轮渲染器（`CC2` / `VARIOUS_DRAW` api 5），但原厂用开关屏蔽了它。补丁通过 `hookC3DAllow` 放行 C3D 模式 `9`、`vd_type0_to_api5` 将 `VARIOUS_DRAW` type `0` 指向 api `5`、`c3d_cc2_heap_21mb` 分配 21 MB C3D 堆，并以 `slot2_atlas_ptr` / `slot2_id_ptr` 回填图集索引，再叠加 1.5× 显示区域、灰色激活描边（`hookStrokePaint`）与 `0.20f` 中心填充透明度（`cc2_fill_alpha_020`），从而在不外挂第三方图像资源的前提下实现原生硬件加速渲染的 12 色区多边形色轮。

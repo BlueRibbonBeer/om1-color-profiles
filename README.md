@@ -16,6 +16,11 @@
 > - **自动处理机制**：自动检测血统（`e14p` / `e143`），在 Section 1/2 中搜索连续空闲 `0xFF` ROM 区域（避开衍生固件已占用的地址），结合 `prebuilt.json`（`e14p`）或 `prebuilt_e143.json`（`e143`）中的 ELF 重定位元数据**以纯 Python 动态重定位 `.text` 代码洞与 `DATA_CAVE`**，并自动扫描与同步衍生 `PM_PAGE` 描述符及 Section 边界字，完整保留衍生固件的既有修改（含 Block 0 之后的其他区块）。
 > - **安全拦截**：原厂 OM-1 II（`E146`，头不是 `OE\x14\x30`）、非 v1.9 固件、已注入色轮补丁或存在 Hook 地址冲突的镜像仍会被严格拦截并报错中止。
 
+> **💡 色轮 UI 原理说明（为何外观与 OM-3 不同）**  
+> 本项目的色轮既非外挂图片、也不是从 OM-3（`E147`）移植的新界面（OM-3 的 `5440–5443` Color Profile 编辑器代码并未编译进 OM-1 / OM-1 II 固件），而是将**固件内部原有的两部分原生能力拼合**：
+> 1. **交互外壳与贴图来自原厂 Color Creator（`CC1` 单色色轮）**：沿用 OM-1 原厂 Color Creator 页面外壳（`E14P` 控件 `5028` / `E143` 控件 `5027`），并将 12 色区色环底图、12 个顶点圆点与 12 个彩色光标点全部映射到原厂 `CC1` 图集（`slot2_id_tab`），因此色环与圆点视觉与原厂色彩创造一脉相承。
+> 2. **12 边形矢量渲染来自被屏蔽的 PEN-F 血统 `CC2`（C3D 模式 9）OpenVG 引擎**：OM-1 / OM-1 II 的 C3D 矢量引擎中始终保留着早期 PEN-F 遗留的 12 色区多边形渲染代码（`VARIOUS_DRAW` api 5），但默认被开关屏蔽。补丁通过 `hookC3DAllow` 放行模式 `9`、将 `VARIOUS_DRAW` type `0` 重定向至 api `5`、补足 21 MB C3D 堆内存并回填空的 Slot 2 贴图指针，同时补上 1.5× 缩放、灰色描边（`hookStrokePaint`）与 `0.20f` 中心半透明填充。详见 [`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md) 与 [`CCWHEEL_B_SUMMARY.md`](./docs/CCWHEEL_B_SUMMARY.md)。
+
 ---
 
 ## 一、一键制作刷机固件（纯 Python，无需 WSL / 无需交叉编译器）
