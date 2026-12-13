@@ -39,13 +39,13 @@ python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 - `--extract-only`：仅解扰并校验 Block 0，导出 `<lineage>-base-main.bin`（供开发或 `om-emu` 使用）
 - `--keep-base`：构建完成后在输出目录保留 `<lineage>-base-main.bin`
 
-### 2. 输出文件与标准参考哈希
-运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成完全确定性的刷机镜像（衍生改版固件同样会自动重定位并验证 Block 0 自洽性后直接打包）：
+### 2. 输出文件
+运行成功后将在 `<out-dir>`（默认 `out-fs1/`）生成刷机镜像（无论官方基线还是衍生改版，均会自动完成重定位与 Block 0 完整性校验后直接打包）：
 
-| 血统 | 输出刷机文件 / SD 卡目录文件 | 官方基线输出 SHA-256 |
-| --- | --- | --- |
-| `e14p`（OM-1 II 移植版） | `E1431900-fs1-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` | `d6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58` |
-| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` | `4b5d1cf3cf1b1495880a6d0a935ae51beb45baf1e4d27b96d429710a44659139` |
+| 血统 | 输出刷机文件 / SD 卡目录文件 |
+| --- | --- |
+| `e14p`（OM-1 II 移植版） | `E1431900-fs1-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` |
+| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-ccwheel-5p.BIN`<br>`to-card-ccwheel-5p/DCOLYMP/E1439999.BIN` |
 
 将生成的 `DCOLYMP/` 文件夹复制到格式化后的 SD 卡根目录即可按常规方式刷机。
 

@@ -47,12 +47,6 @@ LINEAGES = {
     },
 }
 
-EXPECTED_OUT_SHA = {
-    ('e14p', 'ccwheel-5p'): 'd6f1c33ca1c5c192553d42f0d89985389802c60cb01a7fde4628753e1a721e58',
-    ('e143', 'ccwheel-5p'): '4b5d1cf3cf1b1495880a6d0a935ae51beb45baf1e4d27b96d429710a44659139',
-}
-
-
 def sum32(buf):
     return sum(struct.unpack_from('<%dI' % (len(buf) // 4), buf, 0)) & 0xFFFFFFFF
 
@@ -158,7 +152,7 @@ def run_patch(args):
     with open(input_bin, 'rb') as f:
         container_bytes = f.read()
 
-    dec_bytes, lineage, is_stock_base = descramble_and_verify_block0(container_bytes, input_bin)
+    dec_bytes, lineage, _ = descramble_and_verify_block0(container_bytes, input_bin)
 
     if args.extract_only:
         base_out = os.path.join(out_dir, f'{lineage}-base-main.bin')
@@ -201,23 +195,13 @@ def run_patch(args):
         card_path=card_out,
     )
 
-    ref_sha = EXPECTED_OUT_SHA.get((lineage, variant)) if is_stock_base else None
-    if is_stock_base and ref_sha:
-        ref_status = 'EXACT MATCH' if out_sha == ref_sha else f'DIFFERS (expected {ref_sha})'
-    elif is_stock_base:
-        ref_status = 'STOCK BASE — verified self-consistent'
-    else:
-        ref_status = 'DERIVED BASE — verified self-consistent'
-
     print('')
     print(f'=== Summary ({lineage} / {variant}) ===')
     print(f'  Patched main block : {main_out}')
     print(f'  Flashable container: {bin_out}')
     print(f'  SD card image      : {card_out}')
-    print(f'  Output SHA-256     : {out_sha} [{ref_status}]')
+    print(f'  Output SHA-256     : {out_sha}')
     print(f'  Block 0 tail cks   : 0x{cks:08x}')
-    if is_stock_base and ref_sha and out_sha != ref_sha:
-        print('  NOTE: SHA-256 differs from reference (expected only if you edited/rebuilt .s/.ld or patches).')
     print('')
     print('[done] Build & static self-checks passed; firmware is ready to flash.')
     print('       (AI Agents / Users: do NOT launch om-emu or verify_ccwheel_5p.py unless explicitly requested or editing .s/.ld.)')

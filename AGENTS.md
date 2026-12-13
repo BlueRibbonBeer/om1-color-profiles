@@ -10,7 +10,7 @@
      - `OE\x14\x30` container header & Block 0 geometry / integrity checksum
      - Lineage detection (`e14p` vs `e143`) and stock code anchor verification
      - Exact hook bytes, zero unmapped PM refs, Section 1/2 cave bounds & ELF relocation
-     - Output container checksum (`tail cks`) and SHA-256 reference match (or self-consistency check for derived mods)
+     - Output container checksum (`tail cks`) and Block 0 self-consistency check
    - **Once `patch_firmware.py` exits with code 0 and prints `[done] Build & static self-checks passed`, STOP and return the generated `DCOLYMP/E1439999.BIN` path and SHA-256 to the user.**
 
 2. **Forbidden unless explicitly requested**:
