@@ -673,13 +673,23 @@ def apply_crop_modes(data_bytes, target):
     # boxes 6/7 their 16:9 base geometry instead of the crop's true area — the real LCD output
     # pipeline is the one display path that rejected the synthetic crop windows on hardware
     # (EVF is unaffected), so this isolates the LCD-only tables while everything else stays.
-    lcd_geo_base = os.environ.get('OM1_CROP_LCD_GEO', '') == 'base'
+    lcd_geo = os.environ.get('OM1_CROP_LCD_GEO', '')
     for ti, (t, (sw, _sh)) in enumerate(cfg['disp_areas']):
         rows = [struct.unpack_from('<HH', data, off(t) + 4 * k) for k in range(11)]
         assert rows[0] == (0, 0) and rows[5:9] == [(0, 0)] * 4, hex(t)
         h4 = rows[1][1]
-        if lcd_geo_base and ti == 0:
-            new = {5: rows[1], 6: rows[3], 7: rows[3]}
+        if lcd_geo in ('base', 'full') and ti == 0:
+            # rear screen only.  'base': 16:9 area;  'full': the whole panel — the
+            # base-aspect AF frame never leaves the picture window, which is what the
+            # rear OSD pipeline requires (it hard-faults on frame positions outside
+            # the configured picture area; the live view then shows the full panel
+            # with the crop marked by frame lines).
+            if lcd_geo == 'base':
+                new = {5: rows[1], 6: rows[3], 7: rows[3]}
+            else:
+                full = max(rows[1:5], key=lambda r: r[0] * r[1])
+                new = {5: full, 6: full, 7: full}
+            print(f'[crop] LCD geo {lcd_geo} (rear screen): 5/6/7 -> {new[5]}, {new[6]}, {new[7]}')
         else:
             new = {
                 5: (2 * round(h4 * 5 / 4 / 2), h4),
@@ -688,8 +698,6 @@ def apply_crop_modes(data_bytes, target):
             }
         for i, (w, h) in new.items():
             struct.pack_into('<HH', data, off(t) + 4 * i, w, h)
-        if lcd_geo_base and ti == 0:
-            print(f'[crop] LCD geo base (diagnostic): rear display areas 6/7 -> {rows[3]}')
 
     for t, r43, r169 in cfg['af_grids']:
         rows = [struct.unpack_from('<HH', data, off(t) + 4 * k) for k in range(11)]
@@ -699,11 +707,11 @@ def apply_crop_modes(data_bytes, target):
 
     for t, w, r6, r7 in cfg['frame_boxes']:
         assert struct.unpack_from('<4H', data, off(t)) == (0, 0, 0, 0)
-        if lcd_geo_base:
+        if lcd_geo in ('base', 'full'):
             base_box = struct.unpack_from('<4H', data, off(t + 8 * 3))
             for i in (6, 7):
                 struct.pack_into('<4H', data, off(t + 8 * i), *base_box)
-            print(f'[crop] LCD geo base (diagnostic): frame boxes 6/7 @ 0x{t:08x} -> {base_box}')
+            print(f'[crop] LCD geo {lcd_geo} (diagnostic): frame boxes 6/7 @ 0x{t:08x} -> {base_box}')
             continue
         for i, stock, (rw, rh) in ((6, r6, (65, 24)), (7, r7, (21, 9))):
             assert struct.unpack_from('<4H', data, off(t + 8 * i)) == stock, hex(t)
@@ -796,27 +804,12 @@ def apply_crop_modes(data_bytes, target):
 
     # 8. Install all 15 assembled & relocated hook stubs
     skip_hooks = set()
-    _en = os.environ.get('OM1_CROP_EN_SI_SPEC', '')
-    if not _en:
-        # DEFAULT: leave the SI-updater hook (cr_si/cr_chk re-apply) and the AF-spec
-        # remap hook (cr_spec) as stock.  On real OM-1 hardware the spec remap makes
-        # the base-aspect AF-target layout draw over the crop picture and the rear
-        # OSD pipeline hard-faults on the next AF-frame move (verified on camera;
-        # om-emu tolerates it).  Crop aspects then run on their stock hidden-aspect
-        # AF modes and the AF target frame is simply not overlaid on the picture —
-        # the frame lines remain the framing reference.  See
-        # docs/CROP_MODES_PITFALLS.md.  OM1_CROP_EN_SI_SPEC=si|spec|all re-enables
-        # (experimentation only — crashes the rear screen).
+    _ns = os.environ.get('OM1_CROP_NO_SI_SPEC', '')
+    if _ns == '1':
+        # diagnostic: leave the SI-updater hook (cr_si/cr_chk re-apply) and the
+        # AF-spec remap hook (cr_spec) as stock.
         skip_hooks = {'hook_si', 'hook_crg'}
-        print('[crop] AF-spec remap + SI re-apply hooks left stock (rear-OSD limitation)')
-    elif _en == 'si':
-        skip_hooks = {'hook_crg'}
-        print('[crop] OM1_CROP_EN_SI_SPEC=si: hook_si enabled (experimental)')
-    elif _en == 'spec':
-        skip_hooks = {'hook_si'}
-        print('[crop] OM1_CROP_EN_SI_SPEC=spec: hook_crg enabled (experimental)')
-    elif _en == 'all':
-        print('[crop] OM1_CROP_EN_SI_SPEC=all: all hooks enabled (experimental — rear-screen crash)')
+        print('[crop] OM1_CROP_NO_SI_SPEC: hook_si + hook_crg left stock (diagnostic)')
     for hname, (haddr, hexpect) in cfg['hooks'].items():
         if hname in skip_hooks:
             continue

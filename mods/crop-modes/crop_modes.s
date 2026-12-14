@@ -1278,6 +1278,15 @@ cr_spec:
 2:
  mov 3,d0
 3:
+ movhu (608,a0),d1                 /* remap only when the picture is on the EVF
+                                    * (output device == 5): drawing the base-aspect
+                                    * AF target layout over the crop picture hard-
+                                    * faults the rear OSD on hardware (om-emu
+                                    * tolerates it).  On the rear screen the spec
+                                    * stays the raw hidden-aspect id and the AF
+                                    * target overlay is simply not drawn. */
+ cmp 5,d1
+ bne 9f
  movbu d0,(9,a3)
  mov (cr_spn),d0
  inc d0
