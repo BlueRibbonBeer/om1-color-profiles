@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""One-command pure-Python patcher & repacker for CCWheel-5P (5-profile 12-zone color wheel).
+"""One-command pure-Python patcher & repacker for OM-1 firmware mods:
+  - CCWheel-5P (5-profile 12-zone color wheel)
+  - Crop Modes (5:4, XPan 65:24, 21:9 with live-view frame lines & strip-fitted grids)
 
 Requires only Python 3.8+ standard library (Windows / macOS / Linux, zero WSL).
 Supports both:
@@ -32,6 +34,12 @@ LINEAGES = {
             (0x61048dc5, bytes.fromhex('0414a4c80aa001c806a009c9048501841cde0000'), 'hookC3DAllow'),
             (0x611a91b2, bytes.fromhex('cff0f8fef0'), 'hookReset'),
         ),
+        'crop_anchors': (
+            (0x60061204, bytes.fromhex('470c93cd79fd0000'), 'hook_crs'),
+            (0x6006128f, bytes.fromhex('fccf80d273a3'), 'hook_crb'),
+            (0x610e9069, bytes.fromhex('811da500c906'), 'hook_ic'),
+            (0x611b7fe6, bytes.fromhex('4c2144a7d4'), 'hook_blk'),
+        ),
     },
     'e143': {
         'label': 'Stock OM-1 v1.9 (E143)',
@@ -43,6 +51,12 @@ LINEAGES = {
             (0x6056398e, bytes.fromhex('f042a00bc91d'), 'hookP'),
             (0x6103eab1, bytes.fromhex('0414a4c806a001c9048501841cde0000'), 'hookC3DAllow'),
             (0x6119a120, bytes.fromhex('cff0f8fef0'), 'hookReset'),
+        ),
+        'crop_anchors': (
+            (0x600605fd, bytes.fromhex('470c93cd79fd0000'), 'hook_crs'),
+            (0x60060688, bytes.fromhex('fccf80d273a3'), 'hook_crb'),
+            (0x610dc004, bytes.fromhex('811da500c906'), 'hook_ic'),
+            (0x611a93c0, bytes.fromhex('4c2144a7d4'), 'hook_blk'),
         ),
     },
 }
@@ -58,7 +72,7 @@ def load_module(name, path):
     return mod
 
 
-def descramble_and_verify_block0(container_bytes, input_path):
+def descramble_and_verify_block0(container_bytes, input_path, check_ccwheel=True, check_crop=True):
     if len(container_bytes) < 64:
         raise SystemExit(
             f'ERROR: {input_path} is too small ({len(container_bytes)} bytes) to be an OE firmware container.'
@@ -105,7 +119,14 @@ def descramble_and_verify_block0(container_bytes, input_path):
         end2 = struct.unpack_from('<I', dec_bytes, info['end2'] - BASE)[0]
         if info['sec1_min'] <= end1 <= info['sec1_max'] and info['sec2_min'] <= end2 <= info['sec2_max']:
             bad = []
-            for addr, want, aname in info['anchors']:
+            anchor_sets = []
+            if check_ccwheel:
+                anchor_sets.extend(info['anchors'])
+            if check_crop:
+                anchor_sets.extend(info['crop_anchors'])
+            if not anchor_sets:
+                anchor_sets.extend(info['anchors'])
+            for addr, want, aname in anchor_sets:
                 got = dec_bytes[addr - BASE:addr - BASE + len(want)]
                 if got != want:
                     bad.append((addr, aname, got.hex(), want.hex()))
@@ -122,9 +143,9 @@ def descramble_and_verify_block0(container_bytes, input_path):
                 for a, an, g, w in bad:
                     lines.append(f'    0x{a:08x} ({an}): got {g}, expected {w}')
             raise SystemExit(
-                'ERROR: Code anchor mismatch (already-patched CCWheel or conflicting hooks)!\n'
+                'ERROR: Code anchor mismatch (already-patched firmware or conflicting hooks)!\n'
                 + '\n'.join(lines) + '\n'
-                '错误：核心代码锚点不匹配（可能已打过色轮补丁，或存在无法共存的 Hook 冲突）。'
+                '错误：核心代码锚点不匹配（可能已打过相应补丁，或存在无法共存的 Hook 冲突）。'
             )
         raise SystemExit(
             'ERROR: Incompatible firmware version/lineage!\n'
@@ -149,10 +170,20 @@ def run_patch(args):
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
+    enable_ccwheel = not args.no_ccwheel
+    enable_crop = not args.no_crop
+    if not args.extract_only and not enable_ccwheel and not enable_crop:
+        raise SystemExit('ERROR: Both --no-ccwheel and --no-crop specified; nothing to apply.')
+
     with open(input_bin, 'rb') as f:
         container_bytes = f.read()
 
-    dec_bytes, lineage, _ = descramble_and_verify_block0(container_bytes, input_bin)
+    dec_bytes, lineage, _ = descramble_and_verify_block0(
+        container_bytes,
+        input_bin,
+        check_ccwheel=enable_ccwheel if not args.extract_only else False,
+        check_crop=enable_crop if not args.extract_only else False,
+    )
 
     if args.extract_only:
         base_out = os.path.join(out_dir, f'{lineage}-base-main.bin')
@@ -161,11 +192,18 @@ def run_patch(args):
         print(f'[done] extracted base main block -> {base_out}')
         return
 
-    variant = 'ccwheel-5p'
-    variant_us = variant.replace('-', '_')
-    vdir = os.path.join(REPO_ROOT, 'mods', variant)
-    builder = load_module(f'build_{variant_us}', os.path.join(vdir, f'build_{variant_us}.py'))
-    packer = load_module(f'pack_{variant_us}', os.path.join(vdir, f'pack_{variant_us}.py'))
+    if enable_ccwheel and enable_crop:
+        variant = 'ccwheel-5p-crop'
+    elif enable_ccwheel:
+        variant = 'ccwheel-5p'
+    else:
+        variant = 'crop-modes'
+
+    cc_dir = os.path.join(REPO_ROOT, 'mods', 'ccwheel-5p')
+    cr_dir = os.path.join(REPO_ROOT, 'mods', 'crop-modes')
+    packer = load_module('pack_ccwheel_5p', os.path.join(cc_dir, 'pack_ccwheel_5p.py'))
+    cc_builder = load_module('build_ccwheel_5p', os.path.join(cc_dir, 'build_ccwheel_5p.py')) if enable_ccwheel else None
+    cr_builder = load_module('build_crop_modes', os.path.join(cr_dir, 'build_crop_modes.py')) if enable_crop else None
 
     if lineage == 'e14p':
         main_out = os.path.join(out_dir, f'e14p-{variant}-main.bin')
@@ -175,18 +213,26 @@ def run_patch(args):
         bin_out = os.path.join(out_dir, f'E1431900-{lineage}-{variant}.BIN')
     card_out = os.path.join(out_dir, f'to-card-{variant}', 'DCOLYMP', 'E1439999.BIN')
 
-    if args.keep_base:
-        base_path = os.path.join(out_dir, f'{lineage}-base-main.bin')
-        with open(base_path, 'wb') as f:
-            f.write(dec_bytes)
-        print(f'[info] kept base main block -> {base_path}')
-        builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
-    else:
-        with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
+    def apply_chain(base_path, workdir):
+        cur = base_path
+        if enable_ccwheel:
+            nxt = os.path.join(workdir, f'{lineage}-after-ccwheel.bin') if enable_crop else main_out
+            cc_builder.main(src_path=cur, dst_path=nxt, use_prebuilt=args.prebuilt, target=lineage)
+            cur = nxt
+        if enable_crop:
+            cr_builder.main(src_path=cur, dst_path=main_out, target=lineage)
+
+    with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
+        if args.keep_base:
+            base_path = os.path.join(out_dir, f'{lineage}-base-main.bin')
+            with open(base_path, 'wb') as f:
+                f.write(dec_bytes)
+            print(f'[info] kept base main block -> {base_path}')
+        else:
             base_path = os.path.join(tmpdir, f'{lineage}-base-main.bin')
             with open(base_path, 'wb') as f:
                 f.write(dec_bytes)
-            builder.main(src_path=base_path, dst_path=main_out, use_prebuilt=args.prebuilt, target=lineage)
+        apply_chain(base_path, tmpdir)
 
     _, _, out_sha, cks = packer.main(
         tpl_path=input_bin,
@@ -195,8 +241,13 @@ def run_patch(args):
         card_path=card_out,
     )
 
+    mods_desc = ' + '.join(
+        ([f'CCWheel-5P'] if enable_ccwheel else []) +
+        ([f'Crop Modes (5:4, XPan 65:24, 21:9 + frame lines)'] if enable_crop else [])
+    )
     print('')
     print(f'=== Summary ({lineage} / {variant}) ===')
+    print(f'  Enabled modules    : {mods_desc}')
     print(f'  Patched main block : {main_out}')
     print(f'  Flashable container: {bin_out}')
     print(f'  SD card image      : {card_out}')
@@ -209,7 +260,7 @@ def run_patch(args):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(
-        description='Pure-Python OM-1 (E143 v1.9 / E14P ported base & derivatives) CCWheel-5P (5-profile 12-zone) firmware patcher.'
+        description='Pure-Python OM-1 (E143 v1.9 / E14P ported base & derivatives) CCWheel-5P + Crop Modes firmware patcher.'
     )
     ap.add_argument('input_bin', help='Path to baseline or derivative firmware container (.BIN)')
     ap.add_argument(
@@ -231,6 +282,16 @@ def parse_args(argv=None):
         '--prebuilt',
         action='store_true',
         help='Force using prebuilt JSON instead of mods/ccwheel-5p/build/*.bin',
+    )
+    ap.add_argument(
+        '--no-crop',
+        action='store_true',
+        help='Disable Crop Modes (apply CCWheel-5P only)',
+    )
+    ap.add_argument(
+        '--no-ccwheel',
+        action='store_true',
+        help='Disable CCWheel-5P (apply Crop Modes only)',
     )
     return ap.parse_args(argv)
 
