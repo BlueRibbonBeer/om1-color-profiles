@@ -568,6 +568,28 @@ def apply_crop_modes(data_bytes, target):
     assert data[off(text_cave):off(text_cave) + text_len] == b'\xff' * text_len
     data[off(text_cave):off(text_cave) + text_len] = sections['text']
 
+    # OM1_CROP_MIN=1 (diagnostic): NOP the `call cr_el` inside cr_gx so cr_on stays 0
+    # and every cr_on-gated hook (AF-spec remap, save guard, histogram trim, zoom remap,
+    # aspect-set intercept, SI re-apply, grids) runs as a pure pass-through.  Only the
+    # menu / icons / strings / frame lines stay active.
+    if os.environ.get('OM1_CROP_MIN', '') == '1':
+        gx_off = sy['cr_gx_hook'] - text_cave
+        el_off = sy['cr_el'] - text_cave
+        patched = False
+        for i in range(gx_off, gx_off + 0x60):
+            if data[off(text_cave) + i] == 0xCD:
+                raw = int.from_bytes(data[off(text_cave) + i + 1:off(text_cave) + i + 4], 'little')
+                rel = raw & 0xFFFF
+                if rel & 0x8000:
+                    rel -= 0x10000
+                tgt = (text_cave + i) + rel
+                if tgt == sy['cr_el']:
+                    data[off(text_cave) + i:off(text_cave) + i + 5] = b'\xcb' * 5
+                    patched = True
+                    print(f'[crop] OM1_CROP_MIN: cr_el call NOPed at 0x{text_cave + i:08x} — all cr_on-gated hooks pass through')
+                    break
+        assert patched, 'OM1_CROP_MIN: cr_el call not found in cr_gx'
+
     # 3. Allocate gui_data cave in Section 1 (preferred) or Section 2 (fallback for tight Sec 1 derivatives)
     gui_cave = find_free_cave(
         data, len(gui_blob),
@@ -647,17 +669,27 @@ def apply_crop_modes(data_bytes, target):
     put32(wjt + 28, wb)
 
     # 6. Display areas, AF point grids, shooting-screen frame boxes, frame-line styles (FT)
-    for t, (sw, _sh) in cfg['disp_areas']:
+    # OM1_CROP_LCD_GEO=base (diagnostic): give the REAR-screen display-area row 6/7 and the frame
+    # boxes 6/7 their 16:9 base geometry instead of the crop's true area — the real LCD output
+    # pipeline is the one display path that rejected the synthetic crop windows on hardware
+    # (EVF is unaffected), so this isolates the LCD-only tables while everything else stays.
+    lcd_geo_base = os.environ.get('OM1_CROP_LCD_GEO', '') == 'base'
+    for ti, (t, (sw, _sh)) in enumerate(cfg['disp_areas']):
         rows = [struct.unpack_from('<HH', data, off(t) + 4 * k) for k in range(11)]
         assert rows[0] == (0, 0) and rows[5:9] == [(0, 0)] * 4, hex(t)
         h4 = rows[1][1]
-        new = {
-            5: (2 * round(h4 * 5 / 4 / 2), h4),
-            6: (sw, 2 * round(sw * 24 / 65 / 2)),
-            7: (sw, 2 * round(sw * 9 / 21 / 2)),
-        }
+        if lcd_geo_base and ti == 0:
+            new = {5: rows[1], 6: rows[3], 7: rows[3]}
+        else:
+            new = {
+                5: (2 * round(h4 * 5 / 4 / 2), h4),
+                6: (sw, 2 * round(sw * 24 / 65 / 2)),
+                7: (sw, 2 * round(sw * 9 / 21 / 2)),
+            }
         for i, (w, h) in new.items():
             struct.pack_into('<HH', data, off(t) + 4 * i, w, h)
+        if lcd_geo_base and ti == 0:
+            print(f'[crop] LCD geo base (diagnostic): rear display areas 6/7 -> {rows[3]}')
 
     for t, r43, r169 in cfg['af_grids']:
         rows = [struct.unpack_from('<HH', data, off(t) + 4 * k) for k in range(11)]
@@ -667,6 +699,12 @@ def apply_crop_modes(data_bytes, target):
 
     for t, w, r6, r7 in cfg['frame_boxes']:
         assert struct.unpack_from('<4H', data, off(t)) == (0, 0, 0, 0)
+        if lcd_geo_base:
+            base_box = struct.unpack_from('<4H', data, off(t + 8 * 3))
+            for i in (6, 7):
+                struct.pack_into('<4H', data, off(t + 8 * i), *base_box)
+            print(f'[crop] LCD geo base (diagnostic): frame boxes 6/7 @ 0x{t:08x} -> {base_box}')
+            continue
         for i, stock, (rw, rh) in ((6, r6, (65, 24)), (7, r7, (21, 9))):
             assert struct.unpack_from('<4H', data, off(t + 8 * i)) == stock, hex(t)
             h = 2 * round(w * rh / rw / 2)
@@ -690,6 +728,55 @@ def apply_crop_modes(data_bytes, target):
         'evf12_vis',
     )
 
+    # 6b. Sweep for EVERY remaining aspect-indexed area table with zero hidden rows.
+    # The stock firmware leaves the hidden aspects' rows (5..8) zeroed in every copy of
+    # these tables, and the display-setup / AF-target code reads them by the RAW aspect
+    # id — so XPan / 21:9 hand the real display pipeline a (0, 0) area and it crashes
+    # on hardware (the emulator tolerates it). Fill rows 5 / 6 / 7 of each with its
+    # base-aspect geometry (16:9 / 4:3), the same rule used everywhere else.
+    filled = []
+    z16 = bytes(16)
+    spos = 0
+    seen_t = set()
+    dbg_lo, dbg_hi = 0x602db8a0 - BASE, 0x602db950 - BASE
+    while True:
+        zi = data.find(z16, spos)
+        if zi == -1:
+            break
+        if dbg_lo <= zi <= dbg_hi:
+            print(f'[crop][dbg] z16 found at file off 0x{zi:08x} (addr 0x{BASE + zi:08x})')
+        spos = zi + 1
+        t = zi - 20
+        if t < 0 or t % 2:
+            continue
+        a = BASE + t
+        if a in seen_t:
+            continue
+        rows = [struct.unpack_from('<HH', data, t + 4 * k) for k in range(11)]
+        if BASE + t in (0x602db8b2, 0x602db8e6, 0x602db91a):
+            print(f'[crop][dbg] 0x{BASE + t:08x}: rows0={rows[0]} rows5_9_zero={not any(r != (0, 0) for r in rows[5:9])} '
+                  f'r15sane={all(w and 64 <= w <= 4000 and h and 32 <= h <= 3000 for w, h in rows[1:5])} '
+                  f'r911sane={all(r == (0, 0) or (64 <= r[0] <= 4000 and 32 <= r[1] <= 3000) for r in rows[9:11])}')
+        if rows[0] != (0, 0) or any(r != (0, 0) for r in rows[5:9]):
+            continue
+        if not all(w and 64 <= w <= 4000 and h and 32 <= h <= 3000 for w, h in rows[1:5]):
+            continue
+        if not all(r == (0, 0) or (64 <= r[0] <= 4000 and 32 <= r[1] <= 3000) for r in rows[9:11]):
+            continue
+        seen_t.add(a)
+        h4, sw = rows[1][1], rows[3][0]
+        if rows[3][1] == rows[1][1] or rows[3][0] == rows[1][0]:
+            new = {5: rows[1], 6: rows[3], 7: rows[3]}        # point / rect style
+            kind = 'rect'
+        else:
+            new = {5: (2 * round(h4 * 5 / 4 / 2), h4), 6: (sw, 2 * round(sw * 24 / 65 / 2)), 7: (sw, 2 * round(sw * 9 / 21 / 2))}
+            kind = 'area'
+        for i, (w, h) in new.items():
+            struct.pack_into('<HH', data, t + 4 * i, w, h)
+        filled.append(f'0x{a:08x}({kind})')
+    if filled:
+        print(f'[crop] aspect tables filled with base geometry: {", ".join(filled)}')
+
     # 7. Redirect GV_SITES, 4 grid builders (bg_sites), and facade SetValue (sx_call)
     for a in cfg['gv_sites']:
         assert bytes(data[off(a):off(a) + 3]) == b'\x2c\x0d\x01', hex(a)
@@ -708,11 +795,60 @@ def apply_crop_modes(data_bytes, target):
     struct.pack_into('<i', data, off(sx_addr) + 1, sy['cr_sxset'] - sx_addr)
 
     # 8. Install all 15 assembled & relocated hook stubs
+    skip_hooks = set()
+    _en = os.environ.get('OM1_CROP_EN_SI_SPEC', '')
+    if not _en:
+        # DEFAULT: leave the SI-updater hook (cr_si/cr_chk re-apply) and the AF-spec
+        # remap hook (cr_spec) as stock.  On real OM-1 hardware the spec remap makes
+        # the base-aspect AF-target layout draw over the crop picture and the rear
+        # OSD pipeline hard-faults on the next AF-frame move (verified on camera;
+        # om-emu tolerates it).  Crop aspects then run on their stock hidden-aspect
+        # AF modes and the AF target frame is simply not overlaid on the picture —
+        # the frame lines remain the framing reference.  See
+        # docs/CROP_MODES_PITFALLS.md.  OM1_CROP_EN_SI_SPEC=si|spec|all re-enables
+        # (experimentation only — crashes the rear screen).
+        skip_hooks = {'hook_si', 'hook_crg'}
+        print('[crop] AF-spec remap + SI re-apply hooks left stock (rear-OSD limitation)')
+    elif _en == 'si':
+        skip_hooks = {'hook_crg'}
+        print('[crop] OM1_CROP_EN_SI_SPEC=si: hook_si enabled (experimental)')
+    elif _en == 'spec':
+        skip_hooks = {'hook_si'}
+        print('[crop] OM1_CROP_EN_SI_SPEC=spec: hook_crg enabled (experimental)')
+    elif _en == 'all':
+        print('[crop] OM1_CROP_EN_SI_SPEC=all: all hooks enabled (experimental — rear-screen crash)')
     for hname, (haddr, hexpect) in cfg['hooks'].items():
+        if hname in skip_hooks:
+            continue
         if hname == 'hook_str' and str_chain_target:
             data[off(haddr):off(haddr) + len(hexpect)] = bytes(sections[hname])
         else:
             patch_exact(haddr, hexpect, bytes(sections[hname]), hname)
+
+    # OM1_CROP_NO_TPAREA=1 (diagnostic): never re-register the touch-panel drag
+    # area when the AF target moves (e14p). The registration runs only on real
+    # hardware (Set_Touch_Panel_Ctrl_Area, gated on setting 4513 in {4, 8}) and
+    # is the rear-screen-only chain left after the LCD geometry diagnostic.
+    if os.environ.get('OM1_CROP_NO_TPAREA', '') == '1':
+        if target == 'e14p':
+            patch_exact(0x60ba4c29, bytes.fromhex('c90b'), bytes.fromhex('ca0b'), 'no_tparea')
+            print('[crop] OM1_CROP_NO_TPAREA: touch-area re-registration disabled (diagnostic)')
+        else:
+            print('[crop] OM1_CROP_NO_TPAREA: not implemented for e143, skipped')
+    # OM1_CROP_NO_TOUCHCHAIN=1 (diagnostic, supersedes NO_TPAREA): make the whole
+    # touch-area update handler (runs on every AF-target settings write on real
+    # hardware, rear screen only, never in om-emu) return immediately.
+    if os.environ.get('OM1_CROP_NO_TOUCHCHAIN', '') == '1':
+        if target == 'e14p':
+            patch_exact(
+                0x60ba4bef,
+                bytes.fromhex('96832ca111dd186a86'),
+                bytes.fromhex('fcce010000f0dfe01c'),   # mov 0xF0000001,d2 ; ret [d2,d3,a2],28
+                'no_touchchain',
+            )
+            print('[crop] OM1_CROP_NO_TOUCHCHAIN: touch-area update handler disabled (diagnostic)')
+        else:
+            print('[crop] OM1_CROP_NO_TOUCHCHAIN: not implemented for e143, skipped')
 
     # 9. Raise Section 1 (and Section 2 if used) end words to cover new caves
     for c_addr, c_len in ((text_cave, text_len), (gui_cave, len(gui_blob))):
