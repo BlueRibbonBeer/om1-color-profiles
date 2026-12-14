@@ -157,7 +157,7 @@ om1-color-profiles/
 | `mods/crop-modes/` | **Crop Modes**（新增 `5:4` / `XPan (65:24)` / `21:9` 画幅、实时取景框线、条带内网格、AF / 放大 / 直方图 / 回放联动与保存保护；含 `prebuilt*.json`、汇编/链接源码、图标数据与生成脚本、构建脚本） |
 | `mods/maps/` | 双血统 Picture Mode 参数表映射（`e143_pmode_map.py`、`e146_pmode_map.py`） |
 | `tests/` | 模拟器自动化验证套件与辅助库（`verify_ccwheel_5p.py`、`verify_crop_modes.py`、`wsl_play_5p.sh`、`lib/`） |
-| `docs/` | 技术原理总结：[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md) |
+| `docs/` | 技术原理总结：[`CCWHEEL_5P_SUMMARY.md`](./docs/CCWHEEL_5P_SUMMARY.md)；Crop Modes 踩坑记录（第三方补丁共存 / 审计 / 空间）：[`CROP_MODES_PITFALLS.md`](./docs/CROP_MODES_PITFALLS.md) |
 | `emulator/om-emu/` | 上游 `flatpanda/om-emu` 完整可运行源码（commit `88e6502` + 已预打 `E14P` 支持补丁，不含官方固件目录） |
 | `emulator/patches/` | `om-emu-e14p-e147port.patch`（针对 `88e6502` 生成的参考 diff，已在 `emulator/om-emu/` 预应用） |
 
