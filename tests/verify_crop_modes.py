@@ -6,6 +6,9 @@ Usage:
   python -u tests/verify_crop_modes.py <port> <token> --check-nvram <nvram.json>
   python -u tests/verify_crop_modes.py <port> <token> --phase2 [--shots-dir DIR]
   python -u tests/verify_crop_modes.py <port> <token> --evf [--shots-dir DIR]   (om-emu started with --device evf)
+  python -u tests/verify_crop_modes.py <port> <token> --live-switch [--shots-dir DIR]
+          (om-emu started on the rear LCD, no --device evf: the real sequence — boot, XPan, raise the
+          camera to the eye (a live output switch), joystick; the AF target frame must appear on the EVF)
 """
 import argparse
 import base64
@@ -221,16 +224,15 @@ def run_phase1(port, token, shots_dir):
     c.settle()
     print('[5] PASS: Strip-fitted grid lines stay strictly inside XPan crop!')
 
-    # 6. Open AF target selector (joystick left) -> verify cr_spec ran (cr_spn > 0) + capture AF target shot.
-    # The AF-spec remap is EVF-gated: on the rear screen cr_spec passes the raw hidden
-    # aspect through (rear-OSD limitation), so cr_spn only increments on the EVF.
+    # 6. Joystick input -> the stock AF target screen is built, which runs cr_spec.  The AF-spec
+    # remap is gated on the eye-sensor state (CR_EYE == 2), so on the rear screen the spec keeps
+    # the raw hidden-aspect id and cr_spn stays 0 here; --live-switch covers the EVF side.
     c.key('js_left')
     c.settle()
     grab_img(c, os.path.join(shots_dir, f'{tgt}_07_af_target_xpan.png') if shots_dir else None)
     spn = read_u32(d, sy['cr_spn'])
-    # The AF-spec remap is EVF-gated now: on the rear screen the spec passes through
-    # raw and the counter stays 0 (that is the fix for the rear-OSD hard fault).
-    print(f'[6] AF spec remap counter cr_spn={spn} (rear screen: 0 = EVF gate working)')
+    assert spn == 0, f'cr_spn={spn} on the rear screen: the AF-spec remap must stay gated off there'
+    print(f'[6] AF spec remap counter cr_spn={spn} (rear screen, eye away: 0 = gate closed)')
     c.key('ok')
     c.settle()
 
@@ -310,6 +312,103 @@ def read_u16(d, addr):
     return struct.unpack('<H', d.read(addr, 2))[0]
 
 
+# Eye-sensor state byte the AF-spec remap is gated on (same address on E14P and E143): 2 = eye at the
+# finder (the stock output selector picks the EVF), 1 = away (rear LCD).
+CR_EYE = 0xa32c1f44
+
+
+def eye(c, near):
+    """A live LCD <-> EVF output switch, as the eye sensor makes it (not a boot-time --device choice)."""
+    r = c.inp({'type': 'switch', 'id': 'eye', 'value': 1 if near else 0})
+    c.settle()
+    time.sleep(1.0)
+    c.settle()
+    return r
+
+
+def green_px(im):
+    r, g, b = (im[..., k].astype(int) for k in range(3))
+    return int(((g > 180) & (r < 120) & (b < 120)).sum())
+
+
+def run_live_switch(port, token, shots_dir):
+    """The real-camera sequence: boot on the rear LCD, pick XPan, raise the camera to the eye (a live output
+    switch), move the joystick, lower it again.  cr_spec runs when a joystick input builds the stock AF target
+    screen, and its gate must be live at that moment: cr_spn may grow only while the eye is at the finder,
+    and only then is the base-aspect AF target layout (a green AF frame) drawn."""
+    c = om.Client(port, token)
+    st = c.wait_running(60)
+    assert st is not None, 'om-emu never reached running phase'
+    d = omdbg.Dbg(port, token)
+    tgt, cfg, sy = detect_target_and_syms(d)
+    d.body = cfg['body']
+    c.settle()
+    print(f'[live] Connected to {tgt.upper()}')
+
+    def phase():
+        return c.status().get('phase'), c.status().get('error')
+
+    # 0 = not yet sensed (a fresh boot leaves it so in om-emu), 1 = away; neither may open the gate
+    assert read_u8(d, CR_EYE) in (0, 1), 'start on the rear LCD (eye away) for this test'
+    set_aspect(d, cfg, 6)
+    c.settle()
+    assert get_aspect(d, cfg) == 6
+    spn0 = read_u32(d, sy['cr_spn'])
+    assert spn0 == 0, f'cr_spn={spn0} before any joystick input'
+    c.key('js_right')
+    c.settle()
+    spn1 = read_u32(d, sy['cr_spn'])
+    assert spn1 == spn0, f'rear screen: cr_spn grew {spn0} -> {spn1} with the eye away (gate open on the LCD!)'
+    assert phase() == ('running', None), phase()
+    print(f'[live] rear LCD + joystick: cr_spn={spn1} (remap gated off), phase running')
+
+    eye(c, True)
+    assert read_u8(d, CR_EYE) == 2, 'eye at the finder must read 2'
+    c.key('js_right')
+    c.settle()
+    spn2 = read_u32(d, sy['cr_spn'])
+    assert spn2 > spn1, f'EVF: cr_spn stayed {spn2} after a live switch (stale gate: no AF target frame)'
+    im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af.png') if shots_dir else None)
+    g = green_px(im)
+    assert g > 300, f'EVF: no AF target frame drawn after the live switch (green px {g})'
+    assert phase() == ('running', None), phase()
+    print(f'[live] EVF + joystick: cr_spn {spn1} -> {spn2}, green AF frame px={g}, phase running')
+
+    c.key('js_up')
+    c.settle()
+    spn3 = read_u32(d, sy['cr_spn'])
+    assert spn3 > spn2 and phase() == ('running', None), (spn2, spn3, phase())
+    im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af2.png') if shots_dir else None)
+    assert green_px(im) > 300, 'EVF: AF target frame lost on the second joystick input'
+
+    # the other two crop aspects on the EVF: 21:9 (7 -> 16:9) and 5:4 (5 -> 4:3)
+    for asp in (7, 5):
+        set_aspect(d, cfg, asp)
+        c.settle()
+        s0 = read_u32(d, sy['cr_spn'])
+        c.key('js_right')
+        c.settle()
+        s1 = read_u32(d, sy['cr_spn'])
+        assert s1 > s0, f'EVF aspect {asp}: cr_spn stayed {s1}'
+        im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af_{asp}.png') if shots_dir else None)
+        g = green_px(im)
+        assert g > 300, f'EVF aspect {asp}: no AF target frame drawn (green px {g})'
+        print(f'[live] EVF aspect {asp} + joystick: cr_spn {s0} -> {s1}, green AF frame px={g}')
+    set_aspect(d, cfg, 6)
+    c.settle()
+    spn3 = read_u32(d, sy['cr_spn'])
+    eye(c, False)
+    assert read_u8(d, CR_EYE) == 1, 'eye away must read 1'
+    c.key('js_right')
+    c.settle()
+    spn4 = read_u32(d, sy['cr_spn'])
+    assert spn4 == spn3, f'back on the rear LCD: cr_spn grew {spn3} -> {spn4} (gate open on the LCD!)'
+    assert phase() == ('running', None), phase()
+    grab_img(c, os.path.join(shots_dir, f'{tgt}_live_lcd_after.png') if shots_dir else None)
+    print(f'[live] back on the rear LCD + joystick: cr_spn={spn4} (gated off again), phase running')
+    print(f'[live] PASS ({tgt.upper()}): live LCD -> EVF switch gates the AF-spec remap; AF target frame on the EVF')
+
+
 def run_evf(port, token, shots_dir):
     """Verify OM-1 / OM-1 II native 1600x1200 EVF Style 1/2 frame lines and strip grid."""
     c = om.Client(port, token)
@@ -378,6 +477,7 @@ if __name__ == '__main__':
     ap.add_argument('--check-nvram', metavar='PATH')
     ap.add_argument('--phase2', action='store_true')
     ap.add_argument('--evf', action='store_true')
+    ap.add_argument('--live-switch', action='store_true')
     ap.add_argument('--shots-dir', default='')
     a = ap.parse_args()
     if a.phase1:
@@ -388,3 +488,5 @@ if __name__ == '__main__':
         run_phase2(a.port, a.token, a.shots_dir)
     if a.evf:
         run_evf(a.port, a.token, a.shots_dir)
+    if a.live_switch:
+        run_live_switch(a.port, a.token, a.shots_dir)

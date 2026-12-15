@@ -28,6 +28,8 @@
  .set CR_UNC,   0x40000000        /* uncached alias delta */
  .set CR_BUF,   0xa373d280        /* Store M buffered-save copy */
  .set CR_TAGV,  0x43520000        /* 'CR\0\0' */
+ .set CR_EYE,   0xa32c1f44        /* eye-sensor state byte (firmware's own EVF criterion): 2 near / 1 away
+                                   * (set by 0x6007399f on E14P; read by the output selector) */
  .set CR_NRE,   3                 /* max start-up safety-net re-applies */
  .set BL_C,     0x200             /* grid-value tag: remap lines into crop strip */
 
@@ -1278,22 +1280,20 @@ cr_spec:
 2:
  mov 3,d0
 3:
- movhu (608,a0),d1                 /* remap only when the picture is on the EVF
-                                    * (output device == 5, same convention as the
-                                    * frame-style EVF check): the EVF draws the
-                                    * base-aspect AF target layout fine (verified),
-                                    * but the rear OSD hard-faults drawing it over
-                                    * the crop picture — so on the rear screen the
-                                    * spec stays the raw hidden-aspect id and the
-                                    * AF target overlay is not drawn. */
- cmp 5,d1
+ movbu (CR_EYE),d1                 /* remap only while the eye is at the finder.  cr_spec runs
+                                    * when a joystick input builds the stock AF target
+                                    * screen, so the gate must be live at that moment:
+                                    * the aspect object's +608 (and the frame-style
+                                    * object's EVF flag) only hold the boot-time device
+                                    * and never change on a runtime LCD <-> EVF switch,
+                                    * while this byte does (it is what the stock output
+                                    * selector 0x6020f65b tests: eye 2 -> EVF).  On the
+                                    * EVF the base-aspect AF target layout draws and
+                                    * moves; the rear OSD hard-faults drawing it over the
+                                    * crop picture, so with the eye away the spec keeps the
+                                    * raw hidden-aspect id (no AF target overlay). */
+ cmp 2,d1
  bne 9f
- movbu d0,(9,a3)
- mov (cr_spn),d0
- inc d0
- mov d0,(cr_spn)
-9:
- jmp cr_spec_back
  movbu d0,(9,a3)
  mov (cr_spn),d0
  inc d0

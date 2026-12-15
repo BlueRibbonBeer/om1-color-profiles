@@ -746,13 +746,10 @@ def apply_crop_modes(data_bytes, target):
     z16 = bytes(16)
     spos = 0
     seen_t = set()
-    dbg_lo, dbg_hi = 0x602db8a0 - BASE, 0x602db950 - BASE
     while True:
         zi = data.find(z16, spos)
         if zi == -1:
             break
-        if dbg_lo <= zi <= dbg_hi:
-            print(f'[crop][dbg] z16 found at file off 0x{zi:08x} (addr 0x{BASE + zi:08x})')
         spos = zi + 1
         t = zi - 20
         if t < 0 or t % 2:
@@ -761,10 +758,6 @@ def apply_crop_modes(data_bytes, target):
         if a in seen_t:
             continue
         rows = [struct.unpack_from('<HH', data, t + 4 * k) for k in range(11)]
-        if BASE + t in (0x602db8b2, 0x602db8e6, 0x602db91a):
-            print(f'[crop][dbg] 0x{BASE + t:08x}: rows0={rows[0]} rows5_9_zero={not any(r != (0, 0) for r in rows[5:9])} '
-                  f'r15sane={all(w and 64 <= w <= 4000 and h and 32 <= h <= 3000 for w, h in rows[1:5])} '
-                  f'r911sane={all(r == (0, 0) or (64 <= r[0] <= 4000 and 32 <= r[1] <= 3000) for r in rows[9:11])}')
         if rows[0] != (0, 0) or any(r != (0, 0) for r in rows[5:9]):
             continue
         if not all(w and 64 <= w <= 4000 and h and 32 <= h <= 3000 for w, h in rows[1:5]):
@@ -852,30 +845,33 @@ def apply_crop_modes(data_bytes, target):
     # 8. Install all 15 assembled & relocated hook stubs
     skip_hooks = set()
     _en = os.environ.get('OM1_CROP_EN_SI_SPEC', '')
-    if not _en:
-        # DEFAULT (stable): leave the SI-updater hook (cr_si/cr_chk) and the AF-spec
-        # remap hook (cr_spec) as stock.  On real OM-1 hardware, ANY value written to
-        # the AF struct's spec byte other than the raw aspect (6/7 = the stock hidden
-        # ids the camera natively knows) deadlocks the rear screen on the next
-        # joystick AF-frame move (freeze, then watchdog reset) — verified with
-        # remap targets 3 and 10 across six diagnostic builds; om-emu runs the same
-        # code without faulting even in --cpu-faults strict, so the divergence is
-        # consumed by a stock rear-screen path that only real hardware exercises.
-        # Crop aspects then keep their stock hidden-aspect AF modes and the AF
-        # target overlay is simply not drawn — the frame lines remain the framing
-        # reference.  See docs/CROP_MODES_PITFALLS.md §0.2.
-        # OM1_CROP_EN_SI_SPEC=si|spec|all re-enables (experimentation only —
-        # crashes the rear screen).
+    if _en in ('', 'spec'):
+        # DEFAULT: the AF-spec remap hook (cr_spec) is installed and gated on the eye-sensor
+        # state (CR_EYE == 2).  cr_spec runs when a joystick input builds the stock AF target
+        # screen; with the eye at the finder the crop's ratio is remapped to its base (5 -> 1,
+        # 6/7 -> 3) so the base-aspect AF target layout is found and the AF frame is drawn and
+        # moved on the EVF.  On real OM-1 hardware the rear OSD deadlocks drawing that layout
+        # over the crop picture (freeze, then watchdog reset — six diagnostic builds; om-emu
+        # runs the same code without faulting), so with the eye away the spec keeps the raw
+        # hidden-aspect id and no AF target overlay is drawn on the rear screen.  The gate
+        # must be the live eye state: the screen/aspect objects only carry the boot-time
+        # device and never change on a runtime LCD <-> EVF switch (a +608 gate passed only
+        # when om-emu booted with --device evf, and failed on every real camera).
+        # The SI re-apply hook (cr_si/cr_chk, a start-up safety net) stays stock: it is a
+        # pass-through once the start-up is over and was never needed.
+        # See docs/CROP_MODES_PITFALLS.md §0.2.
+        skip_hooks = {'hook_si'}
+        print('[crop] AF-spec remap installed, gated on the eye sensor (AF target frame on the EVF only)')
+    elif _en == 'off':
         skip_hooks = {'hook_si', 'hook_crg'}
-        print('[crop] AF-spec remap + SI re-apply hooks left stock (rear-screen limitation; OM1_CROP_EN_SI_SPEC to re-enable)')
+        print('[crop] OM1_CROP_EN_SI_SPEC=off: AF-spec remap + SI re-apply hooks left stock')
     elif _en == 'si':
         skip_hooks = {'hook_crg'}
-        print('[crop] OM1_CROP_EN_SI_SPEC=si: hook_crg enabled (experimental — rear-screen crash)')
-    elif _en == 'spec':
-        skip_hooks = {'hook_si'}
-        print('[crop] OM1_CROP_EN_SI_SPEC=spec: hook_si enabled (experimental — rear-screen crash)')
+        print('[crop] OM1_CROP_EN_SI_SPEC=si: SI re-apply hook only (AF-spec remap stock)')
     elif _en == 'all':
-        print('[crop] OM1_CROP_EN_SI_SPEC=all: all hooks enabled (experimental — rear-screen crash)')
+        print('[crop] OM1_CROP_EN_SI_SPEC=all: all hooks enabled (eye-gated AF-spec remap + SI re-apply)')
+    else:
+        raise SystemExit(f'OM1_CROP_EN_SI_SPEC={_en!r}: use off | si | spec | all')
     for hname, (haddr, hexpect) in cfg['hooks'].items():
         if hname in skip_hooks:
             continue

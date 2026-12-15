@@ -9,11 +9,11 @@
 > **🆕 Crop Modes（新增画幅模式，思路移植自 `caduceus-om3` 的 OM-3 实现）功能一览**  
 > 在原厂 Image Aspect（设定 269）菜单中新增 **`5:4`、`XPan (65:24)`、`21:9`** 三种画幅，与原厂 `4:3 / 16:9 / 3:2 / 1:1 / 3:4` 并列（菜单列表、SCP 条带 / 单元图标、顶栏图标均扩展为 8 项，并带专用图标）：
 > 1. **实时取景框线**：后背 LCD（框线样式 `29 / 26 / 27`）、EVF Style 3（样式 `22 / 30 / 31`）与 EVF Style 1/2（另一套独立框线表，新增样式 `33 / 34 / 35`）均按 5:4 / XPan / 21:9 显示框线；三分法 / 6×4 / 黄金分割网格会自动压缩进画幅条带内。
-> 2. **全链路联动**：放大对焦区域、实时直方图裁剪、回放边框与标签、Image Aspect 菜单的像素尺寸记录均随画幅切换。**已知限制（真机验证）**：**EVF 下 AF 规格重映射完整生效**（AF 目标框随裁切画幅正常显示/移动，已真机验证）；**后背屏下 AF 目标选框不叠加**——OM-1 的后背 OSD 流水线在裁切图片上绘制基础画幅选框会硬错误（OM-3 无此问题），因此后背屏保持原始画幅规格（对焦按原厂隐藏画幅模式正常工作，构图以框线为准）。详见 [`docs/CROP_MODES_PITFALLS.md`](./docs/CROP_MODES_PITFALLS.md) §0.2。
+> 2. **全链路联动**：放大对焦区域、实时直方图裁剪、回放边框与标签、Image Aspect 菜单的像素尺寸记录均随画幅切换。**AF 目标选框（已知限制）**：摇杆操作时原厂会构建“AF 目标画面”，其布局表只认 4:3 / 3:2 / 16:9 / 1:1 / 3:4；补丁在该画面的规格里把裁切画幅映射到基础画幅（`5:4→4:3`、`XPan / 21:9→16:9`），但**只在眼部传感器检测到眼睛（EVF 取景）时生效**：EVF 上 AF 目标框按基础画幅布局正常显示/移动；后背屏保持原始隐藏画幅规格、不叠加 AF 目标框——真机上后背 OSD 在裁切画面上绘制基础画幅选框会死锁重启（六轮分层排查确认，OM-3 无此问题），对焦仍按原厂隐藏画幅模式工作，构图以框线为准。门控读的是固件自己的眼部传感器状态字节（与原厂输出选择逻辑同一判据），运行中在后背屏 ↔ EVF 之间切换时实时生效。**验证范围**：后背屏不崩（真机，旧版即已确认）；“运行中切到 EVF 后选框出现、框线不乱跑”目前只在 `om-emu` 按**真机时序**重放验证（后背屏开机 → 选画幅 → 运行中切 EVF → 拨摇杆，`verify_crop_modes.py --live-switch`），**真机尚待确认**。详见 [`docs/CROP_MODES_PITFALLS.md`](./docs/CROP_MODES_PITFALLS.md) §0.2。
 > 3. **保存保护与开机恢复（Save Guard）**：原厂设定存储（Store M）不认识新值；补丁在保存前把 RAM 中的画幅临时写成其「基础比例」（`5:4→4:3`、`XPan / 21:9→16:9`）并写入 `'CR\0<id>'` 标记，下次开机自动恢复为所选画幅，NVRAM 校验和保持有效。
 > 4. **不新增设定值编号**：`5:4` 复用原厂隐藏值 `5`，`XPan` / `21:9` 复用两个闲置的隐藏值 `6` / `7`；所有只认识 `1/2/3/4/9` 的原厂查表逻辑都会落到画幅的「基础比例」，不会出现非法值。
 >
-> **⚠️ 验证范围（请如实告知使用者）**：以上行为已在 `om-emu` 仿真器中对 `E14P` / `E143` 两个血统验证过——启动与 `--sec-ready` 审计、字符串与图标、LCD 与 EVF 框线、条带内网格、AF 规格重映射、保存保护与冷启动恢复；在与第三方补丁（如 Q-LUT）共存的衍生固件上，还验证了钩子链共存（本补丁的字符串 / 图标钩子与其钩子按原厂寄存器约定互相衔接，双方自定义 ID 段不冲突）。**真实相机上尚未验证**：拍照裁切、实际取景画面裁切、直方图、回放、放大对焦；Image Aspect 菜单本身也未在仿真器中逐一打开核对。刷机前请自行评估风险。
+> **⚠️ 验证范围（请如实告知使用者）**：以上行为已在 `om-emu` 仿真器中对 `E14P` / `E143` 两个血统验证过——启动与 `--sec-ready` 审计、字符串与图标、LCD 与 EVF 框线、条带内网格、AF 规格重映射（后背屏门控关闭；按真机时序运行中切到 EVF 后门控打开、AF 目标框出现）、保存保护与冷启动恢复；在与第三方补丁（如 Q-LUT）共存的衍生固件上，还验证了钩子链共存（本补丁的字符串 / 图标钩子与其钩子按原厂寄存器约定互相衔接，双方自定义 ID 段不冲突）。**真实相机上尚未验证**：拍照裁切、实际取景画面裁切、直方图、回放、放大对焦；Image Aspect 菜单本身也未在仿真器中逐一打开核对；EVF 上的 AF 目标框（眼部传感器门控）尚待真机确认。刷机前请自行评估风险。
 
 > **⚠️ 固件兼容性矩阵（自动识别血统 + 纯 Python 动态重定位）**  
 > [patch_firmware.py](./patch_firmware.py) 与底层构建器内置双血统映射表及纯 Python ELF 重定位引擎，可自动识别并在同一入口处理以下 **4 类 OM-1 固件**：
@@ -119,10 +119,11 @@ python -u -I tests/verify_ccwheel_5p.py 8923 <token> --phase1
 python -u -I tests/verify_ccwheel_5p.py 8923 <token> --phase2
 
 # Crop Modes 验证（verify_crop_modes.py 同样自动侦测 E14P / E143 与重定位偏移；需要 Pillow 与 numpy）：
-python -u -I tests/verify_crop_modes.py 8923 <token> --phase1 --shots-dir shots   # 字符串 / 图标 / LCD 框线 / 条带网格 / AF 规格，最后关机
+python -u -I tests/verify_crop_modes.py 8923 <token> --phase1 --shots-dir shots   # 字符串 / 图标 / LCD 框线 / 条带网格 / AF 规格（后背屏门控关闭），最后关机
 python -u -I tests/verify_crop_modes.py --check-nvram <nvram.json>                # 关机后检查 Store M 封存值与 CR 标记
 python -u -I tests/verify_crop_modes.py 8923 <token> --phase2                     # 用同一 NVRAM 冷重启，检查画幅恢复
 python -u -I tests/verify_crop_modes.py 8923 <token> --evf                        # 1600x1200 EVF Style 1/2 框线（模拟器需以 --device evf 启动）
+python -u -I tests/verify_crop_modes.py 8923 <token> --live-switch               # 真机时序：后背屏开机 → XPan → 运行中切 EVF → 摇杆（模拟器要正常启动到拍摄画面：不加 --device evf / --start menu）
 ```
 （Linux / WSL / macOS 也可直接用 [`tests/wsl_play_5p.sh`](./tests/wsl_play_5p.sh)，通过 `OM_EMU_MODEL=E143` 或 `E14P` 切换目标。）
 
