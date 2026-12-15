@@ -1276,15 +1276,24 @@ cr_spec:
  cmp 7,d0
  bne 9f
 2:
- mov 3,d0                         /* NOTE: remap targets 3 (16:9) and 10 (17:9) BOTH
-                                  * crash the rear screen on real OM-1 hardware when
-                                  * the AF frame moves over the crop picture (the
-                                  * rear OSD consumes the raw aspect elsewhere and
-                                  * deadlocks on the mismatch; om-emu tolerates it).
-                                  * The builder therefore leaves this hook stock by
-                                  * default (OM1_CROP_EN_SI_SPEC re-enables for
-                                  * experimentation).  See docs/CROP_MODES_PITFALLS.md. */
+ mov 3,d0
 3:
+ movhu (608,a0),d1                 /* remap only when the picture is on the EVF
+                                    * (output device == 5, same convention as the
+                                    * frame-style EVF check): the EVF draws the
+                                    * base-aspect AF target layout fine (verified),
+                                    * but the rear OSD hard-faults drawing it over
+                                    * the crop picture — so on the rear screen the
+                                    * spec stays the raw hidden-aspect id and the
+                                    * AF target overlay is not drawn. */
+ cmp 5,d1
+ bne 9f
+ movbu d0,(9,a3)
+ mov (cr_spn),d0
+ inc d0
+ mov d0,(cr_spn)
+9:
+ jmp cr_spec_back
  movbu d0,(9,a3)
  mov (cr_spn),d0
  inc d0
