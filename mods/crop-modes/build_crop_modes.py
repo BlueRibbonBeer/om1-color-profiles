@@ -785,6 +785,53 @@ def apply_crop_modes(data_bytes, target):
     if filled:
         print(f'[crop] aspect tables filled with base geometry: {", ".join(filled)}')
 
+    # 6c. Sweep for picture-area tables whose hidden rows carry the STOCK 5:4/7:6/6:5
+    # geometry (non-zero).  EXPERIMENTATION ONLY (OM1_CROP_FILL_HIDDEN=1): on real
+    # hardware the verified-stable configuration predates this sweep, and filling
+    # these tables did not fix the rear-screen crash — consumers that read them may
+    # run deeper with valid-looking data than with the stock zeros.  Off by default.
+    filled2 = []
+    if os.environ.get('OM1_CROP_FILL_HIDDEN', '') == '1':
+
+        def _dims_ok(w, h):
+            return w and 64 <= w <= 4000 and h and 32 <= h <= 3000
+
+        n = len(data)
+        for t in range(0, n - 44, 2):
+            r1 = struct.unpack_from('<HH', data, t + 4)
+            if not (_dims_ok(*r1) and abs(r1[1] - r1[0] * 3 / 4) < 4):
+                continue
+            r3 = struct.unpack_from('<HH', data, t + 12)
+            if not (_dims_ok(*r3) and abs(r3[1] - r3[0] * 9 / 16) < 4):
+                continue
+            r2 = struct.unpack_from('<HH', data, t + 8)
+            if not (_dims_ok(*r2) and abs(r2[1] - r2[0] * 2 / 3) < 5):
+                continue
+            r4 = struct.unpack_from('<HH', data, t + 16)
+            if not (_dims_ok(*r4) and abs(r4[1] - r4[0]) < 4):
+                continue
+            r9 = struct.unpack_from('<HH', data, t + 36)
+            if not (_dims_ok(*r9) and abs(r9[1] - r9[0] * 4 / 3) < 5):
+                continue
+            if any(struct.unpack_from('<HH', data, t + 4 * k) == (0, 0) for k in (0, 5, 6, 7)):
+                continue
+            a = BASE + t
+            h4, sw = r1[1], r3[0]
+            new = {
+                5: (2 * round(h4 * 5 / 4 / 2), h4),
+                6: (sw, 2 * round(sw * 24 / 65 / 2)),
+                7: (sw, 2 * round(sw * 9 / 21 / 2)),
+            }
+            cur = {k: struct.unpack_from('<HH', data, t + 4 * k) for k in (5, 6, 7)}
+            if all(new[k] == cur[k] for k in (5, 6, 7)):
+                continue
+            for i, (w, h) in new.items():
+                struct.pack_into('<HH', data, t + 4 * i, w, h)
+            filled2.append(f'0x{a:08x}')
+
+    if filled2:
+        print(f'[crop] hidden-geometry aspect tables filled: {", ".join(filled2)}')
+
     # 7. Redirect GV_SITES, 4 grid builders (bg_sites), and facade SetValue (sx_call)
     for a in cfg['gv_sites']:
         assert bytes(data[off(a):off(a) + 3]) == b'\x2c\x0d\x01', hex(a)
@@ -804,12 +851,31 @@ def apply_crop_modes(data_bytes, target):
 
     # 8. Install all 15 assembled & relocated hook stubs
     skip_hooks = set()
-    _ns = os.environ.get('OM1_CROP_NO_SI_SPEC', '')
-    if _ns == '1':
-        # diagnostic: leave the SI-updater hook (cr_si/cr_chk re-apply) and the
-        # AF-spec remap hook (cr_spec) as stock.
+    _en = os.environ.get('OM1_CROP_EN_SI_SPEC', '')
+    if not _en:
+        # DEFAULT (stable): leave the SI-updater hook (cr_si/cr_chk) and the AF-spec
+        # remap hook (cr_spec) as stock.  On real OM-1 hardware, ANY value written to
+        # the AF struct's spec byte other than the raw aspect (6/7 = the stock hidden
+        # ids the camera natively knows) deadlocks the rear screen on the next
+        # joystick AF-frame move (freeze, then watchdog reset) — verified with
+        # remap targets 3 and 10 across six diagnostic builds; om-emu runs the same
+        # code without faulting even in --cpu-faults strict, so the divergence is
+        # consumed by a stock rear-screen path that only real hardware exercises.
+        # Crop aspects then keep their stock hidden-aspect AF modes and the AF
+        # target overlay is simply not drawn — the frame lines remain the framing
+        # reference.  See docs/CROP_MODES_PITFALLS.md §0.2.
+        # OM1_CROP_EN_SI_SPEC=si|spec|all re-enables (experimentation only —
+        # crashes the rear screen).
         skip_hooks = {'hook_si', 'hook_crg'}
-        print('[crop] OM1_CROP_NO_SI_SPEC: hook_si + hook_crg left stock (diagnostic)')
+        print('[crop] AF-spec remap + SI re-apply hooks left stock (rear-screen limitation; OM1_CROP_EN_SI_SPEC to re-enable)')
+    elif _en == 'si':
+        skip_hooks = {'hook_crg'}
+        print('[crop] OM1_CROP_EN_SI_SPEC=si: hook_crg enabled (experimental — rear-screen crash)')
+    elif _en == 'spec':
+        skip_hooks = {'hook_si'}
+        print('[crop] OM1_CROP_EN_SI_SPEC=spec: hook_si enabled (experimental — rear-screen crash)')
+    elif _en == 'all':
+        print('[crop] OM1_CROP_EN_SI_SPEC=all: all hooks enabled (experimental — rear-screen crash)')
     for hname, (haddr, hexpect) in cfg['hooks'].items():
         if hname in skip_hooks:
             continue
