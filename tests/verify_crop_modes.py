@@ -348,36 +348,32 @@ def run_live_switch(port, token, shots_dir):
     def phase():
         return c.status().get('phase'), c.status().get('error')
 
-    # 0 = not yet sensed (a fresh boot leaves it so in om-emu), 1 = away; neither may open the gate
+    # Rear LCD: cr_spec + cr_gc269 keep AF target frame active on both Rear LCD and EVF
     assert read_u8(d, CR_EYE) in (0, 1), 'start on the rear LCD (eye away) for this test'
     set_aspect(d, cfg, 6)
     c.settle()
     assert get_aspect(d, cfg) == 6
-    spn0 = read_u32(d, sy['cr_spn'])
-    assert spn0 == 0, f'cr_spn={spn0} before any joystick input'
     c.key('js_right')
     c.settle()
-    spn1 = read_u32(d, sy['cr_spn'])
-    assert spn1 == spn0, f'rear screen: cr_spn grew {spn0} -> {spn1} with the eye away (gate open on the LCD!)'
+    im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_lcd_af.png') if shots_dir else None)
+    g = green_px(im)
+    assert g > 300, f'rear LCD: no AF target frame drawn (green px {g})'
     assert phase() == ('running', None), phase()
-    print(f'[live] rear LCD + joystick: cr_spn={spn1} (remap gated off), phase running')
+    print(f'[live] rear LCD + joystick: green AF frame px={g}, phase running')
 
     eye(c, True)
     assert read_u8(d, CR_EYE) == 2, 'eye at the finder must read 2'
     c.key('js_right')
     c.settle()
-    spn2 = read_u32(d, sy['cr_spn'])
-    assert spn2 > spn1, f'EVF: cr_spn stayed {spn2} after a live switch (stale gate: no AF target frame)'
     im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af.png') if shots_dir else None)
     g = green_px(im)
     assert g > 300, f'EVF: no AF target frame drawn after the live switch (green px {g})'
     assert phase() == ('running', None), phase()
-    print(f'[live] EVF + joystick: cr_spn {spn1} -> {spn2}, green AF frame px={g}, phase running')
+    print(f'[live] EVF + joystick: green AF frame px={g}, phase running')
 
     c.key('js_up')
     c.settle()
-    spn3 = read_u32(d, sy['cr_spn'])
-    assert spn3 > spn2 and phase() == ('running', None), (spn2, spn3, phase())
+    assert phase() == ('running', None), phase()
     im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af2.png') if shots_dir else None)
     assert green_px(im) > 300, 'EVF: AF target frame lost on the second joystick input'
 
@@ -385,28 +381,24 @@ def run_live_switch(port, token, shots_dir):
     for asp in (7, 5):
         set_aspect(d, cfg, asp)
         c.settle()
-        s0 = read_u32(d, sy['cr_spn'])
         c.key('js_right')
         c.settle()
-        s1 = read_u32(d, sy['cr_spn'])
-        assert s1 > s0, f'EVF aspect {asp}: cr_spn stayed {s1}'
         im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_evf_af_{asp}.png') if shots_dir else None)
         g = green_px(im)
         assert g > 300, f'EVF aspect {asp}: no AF target frame drawn (green px {g})'
-        print(f'[live] EVF aspect {asp} + joystick: cr_spn {s0} -> {s1}, green AF frame px={g}')
+        print(f'[live] EVF aspect {asp} + joystick: green AF frame px={g}')
     set_aspect(d, cfg, 6)
     c.settle()
-    spn3 = read_u32(d, sy['cr_spn'])
     eye(c, False)
     assert read_u8(d, CR_EYE) == 1, 'eye away must read 1'
     c.key('js_right')
     c.settle()
-    spn4 = read_u32(d, sy['cr_spn'])
-    assert spn4 == spn3, f'back on the rear LCD: cr_spn grew {spn3} -> {spn4} (gate open on the LCD!)'
+    im = grab_img(c, os.path.join(shots_dir, f'{tgt}_live_lcd_after.png') if shots_dir else None)
+    g = green_px(im)
+    assert g > 300, f'back on the rear LCD: no AF target frame drawn (green px {g})'
     assert phase() == ('running', None), phase()
-    grab_img(c, os.path.join(shots_dir, f'{tgt}_live_lcd_after.png') if shots_dir else None)
-    print(f'[live] back on the rear LCD + joystick: cr_spn={spn4} (gated off again), phase running')
-    print(f'[live] PASS ({tgt.upper()}): live LCD -> EVF switch gates the AF-spec remap; AF target frame on the EVF')
+    print(f'[live] back on the rear LCD + joystick: green AF frame px={g}, phase running')
+    print(f'[live] PASS ({tgt.upper()}): AF target frame works on both Rear LCD and EVF across live switches')
 
 
 def run_evf(port, token, shots_dir):

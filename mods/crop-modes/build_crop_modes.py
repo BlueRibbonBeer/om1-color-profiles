@@ -111,6 +111,10 @@ CROP_TARGETS = {
         'label_sites': (0x611c6f21, 0x61220c04, 0x61220d3f),
         'frame_site': 0x61223aff,
         'bg_sites': (0x611bb5d1, 0x611d35fc, 0x611d9e04, 0x6122379e),
+        'gc269_sites': (
+            0x6116fd2c, 0x6118c972, 0x6118dfef, 0x6118f311,
+            0x611ba7d4, 0x611baf4b, 0x611d1547,
+        ),
         'sx_call': (0x60b7c766, bytes.fromhex('dde9d40200f044')),
         'hooks': {
             'hook_crs': (0x60061204, bytes.fromhex('470c93cd79fd0000')),
@@ -207,6 +211,10 @@ CROP_TARGETS = {
         'label_sites': (0x611b7db5, 0x6121045e, 0x61210593),
         'frame_site': 0x61213006,
         'bg_sites': (0x611ac9ab, 0x611c4940, 0x611cb335, 0x61212cac),
+        'gc269_sites': (
+            0x61161660, 0x6117dbb5, 0x6117f232, 0x61180554,
+            0x611abbae, 0x611ac325, 0x611c272f,
+        ),
         'sx_call': (0x60b70414, bytes.fromhex('dd80ca0200f044')),
         'hooks': {
             'hook_crs': (0x600605fd, bytes.fromhex('470c93cd79fd0000')),
@@ -842,6 +850,20 @@ def apply_crop_modes(data_bytes, target):
 
     struct.pack_into('<i', data, off(sx_addr) + 1, sy['cr_sxset'] - sx_addr)
 
+    for a in cfg.get('gc269_sites', ()):
+        o = off(a)
+        b = bytes(data[o:o + 15])
+        if b[:6] == b'\xf0\x08\x3d\xf8\x2a\x0c' and b[6] == 0x21 and b[8:13] == b'\x2c\x0d\x01\xf0\xf2':
+            a1_insn = b[2:3] + b[6:8]           # mov sp,a1; add XX,a1 (3 B)
+            call_va = a + 3
+        elif b[:8] == b'\xf0\x08\x2c\x0d\x01\xf8\x2a\x0c' and b[8] == 0x25 and b[11:15] == b'\xf1\x6d\xf0\xf2':
+            a1_insn = b[8:13]                   # mov YYYY,a1; add d3,a1 (5 B)
+            call_va = a + 5
+        else:
+            raise AssertionError(f'Unexpected gc269_site bytes at 0x{a:08x}: {b.hex()}')
+        patch = a1_insn + b'\xdd' + struct.pack('<i', sy['cr_gc269'] - call_va) + b'\x00\x0c\xcb\xcb\xcb'
+        data[o:o + len(patch)] = patch
+
     # 8. Install all 15 assembled & relocated hook stubs
     skip_hooks = set()
     _en = os.environ.get('OM1_CROP_EN_SI_SPEC', '')
@@ -861,7 +883,7 @@ def apply_crop_modes(data_bytes, target):
         # pass-through once the start-up is over and was never needed.
         # See docs/CROP_MODES_PITFALLS.md §0.2.
         skip_hooks = {'hook_si'}
-        print('[crop] AF-spec remap installed, gated on the eye sensor (AF target frame on the EVF only)')
+        print('[crop] AF-spec remap + cr_gc269 installed (AF target frame on both Rear LCD and EVF)')
     elif _en == 'off':
         skip_hooks = {'hook_si', 'hook_crg'}
         print('[crop] OM1_CROP_EN_SI_SPEC=off: AF-spec remap + SI re-apply hooks left stock')

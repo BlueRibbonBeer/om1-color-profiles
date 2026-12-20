@@ -1280,26 +1280,44 @@ cr_spec:
 2:
  mov 3,d0
 3:
- movbu (CR_EYE),d1                 /* remap only while the eye is at the finder.  cr_spec runs
-                                    * when a joystick input builds the stock AF target
-                                    * screen, so the gate must be live at that moment:
-                                    * the aspect object's +608 (and the frame-style
-                                    * object's EVF flag) only hold the boot-time device
-                                    * and never change on a runtime LCD <-> EVF switch,
-                                    * while this byte does (it is what the stock output
-                                    * selector 0x6020f65b tests: eye 2 -> EVF).  On the
-                                    * EVF the base-aspect AF target layout draws and
-                                    * moves; the rear OSD hard-faults drawing it over the
-                                    * crop picture, so with the eye away the spec keeps the
-                                    * raw hidden-aspect id (no AF target overlay). */
- cmp 2,d1
- bne 9f
+ /* Remap 5 -> 1 (5:4 -> 4:3); 6,7 -> 3 (XPan/21:9 -> 16:9) on both Rear LCD and EVF. */
  movbu d0,(9,a3)
  mov (cr_spn),d0
  inc d0
  mov d0,(cr_spn)
 9:
  jmp cr_spec_back
+
+/* cr_gc269: get_client(269) wrapper for AF_Target_Actuator & viewer spec sites.
+ * Entry: a0 = client object from get_client, a1 = output pointer (&var).
+ * Preserves d2, d3, a3; calls (12, *a0)(d0=269, a1=&var) then remaps 5->1, 6/7->3.
+ * Call site uses `call cr_gc269,[],12` (7 B) after loading a1 = &var. */
+cr_gc269:
+ mov a1,(8,sp)
+ mov (a0),a2
+ mov (12,a2),a2
+ mov 269,d0
+ calls (a2)
+ movbu (cr_on),d1
+ cmp 0,d1
+ beq 9f
+ mov (8,sp),a1
+ mov (a1),d1
+ cmp 5,d1
+ bne 1f
+ mov 1,d1
+ mov d1,(a1)
+ bra 9f
+1:
+ cmp 6,d1
+ beq 2f
+ cmp 7,d1
+ bne 9f
+2:
+ mov 3,d1
+ mov d1,(a1)
+9:
+ ret [],12
 
 cr_dhm:
  movm [d2,d3,a2,a3],(sp)          /* stock 6-byte prologue */
