@@ -2,6 +2,7 @@
 """One-command pure-Python patcher & repacker for OM-1 firmware mods:
   - CCWheel-5P (5-profile 12-zone color wheel)
   - Crop Modes (5:4, XPan 65:24, 21:9 with live-view frame lines & strip-fitted grids)
+  - Half-Frame Diptych (3:4×2 dual-shot A53 stitcher, split-screen preview, review & Touch-AF)
 
 Requires only Python 3.8+ standard library (Windows / macOS / Linux, zero WSL).
 Supports both:
@@ -13,6 +14,7 @@ import argparse
 import hashlib
 import importlib.util
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -40,6 +42,13 @@ LINEAGES = {
             (0x610e9069, bytes.fromhex('811da500c906'), 'hook_ic'),
             (0x611b7fe6, bytes.fromhex('4c2144a7d4'), 'hook_blk'),
         ),
+        'diptych_anchors': (
+            (0x610f0ab8, bytes.fromhex('fab48c01ac'), 'hook_clock'),
+            (0x60209455, bytes.fromhex('5c045078aa00c827'), 'hook_dp_img2'),
+            (0x602094e9, bytes.fromhex('f82304f202'), 'hook_dp_lvl'),
+            (0x601e9d88, bytes.fromhex('938002cda442b010'), 'hook_dp_th'),
+            (0x60c0b624, bytes.fromhex('fa00a001de0000'), 'hook_dp_rv'),
+        ),
     },
     'e143': {
         'label': 'Stock OM-1 v1.9 (E143)',
@@ -58,6 +67,13 @@ LINEAGES = {
             (0x610dc004, bytes.fromhex('811da500c906'), 'hook_ic'),
             (0x611a93c0, bytes.fromhex('4c2144a7d4'), 'hook_blk'),
         ),
+        'diptych_anchors': (
+            (0x610e3a53, bytes.fromhex('fab48c01ac'), 'hook_clock'),
+            (0x602032da, bytes.fromhex('5c045078aa00c827'), 'hook_dp_img2'),
+            (0x6020336e, bytes.fromhex('f82304f202'), 'hook_dp_lvl'),
+            (0x601e4f6d, bytes.fromhex('938002cdb441300c'), 'hook_dp_th'),
+            (0x60bfbf25, bytes.fromhex('fa00a001de0000'), 'hook_dp_rv'),
+        ),
     },
 }
 
@@ -72,7 +88,7 @@ def load_module(name, path):
     return mod
 
 
-def descramble_and_verify_block0(container_bytes, input_path, check_ccwheel=True, check_crop=True):
+def descramble_and_verify_block0(container_bytes, input_path, check_ccwheel=True, check_crop=True, check_diptych=True):
     if len(container_bytes) < 64:
         raise SystemExit(
             f'ERROR: {input_path} is too small ({len(container_bytes)} bytes) to be an OE firmware container.'
@@ -124,6 +140,8 @@ def descramble_and_verify_block0(container_bytes, input_path, check_ccwheel=True
                 anchor_sets.extend(info['anchors'])
             if check_crop:
                 anchor_sets.extend(info['crop_anchors'])
+            if check_diptych:
+                anchor_sets.extend(info['diptych_anchors'])
             if not anchor_sets:
                 anchor_sets.extend(info['anchors'])
             for addr, want, aname in anchor_sets:
@@ -172,8 +190,9 @@ def run_patch(args):
 
     enable_ccwheel = not args.no_ccwheel
     enable_crop = not args.no_crop
-    if not args.extract_only and not enable_ccwheel and not enable_crop:
-        raise SystemExit('ERROR: Both --no-ccwheel and --no-crop specified; nothing to apply.')
+    enable_diptych = not args.no_diptych
+    if not args.extract_only and not enable_ccwheel and not enable_crop and not enable_diptych:
+        raise SystemExit('ERROR: All modules disabled (--no-ccwheel --no-crop --no-diptych); nothing to apply.')
 
     with open(input_bin, 'rb') as f:
         container_bytes = f.read()
@@ -183,6 +202,7 @@ def run_patch(args):
         input_bin,
         check_ccwheel=enable_ccwheel if not args.extract_only else False,
         check_crop=enable_crop if not args.extract_only else False,
+        check_diptych=enable_diptych if not args.extract_only else False,
     )
 
     if args.extract_only:
@@ -192,18 +212,22 @@ def run_patch(args):
         print(f'[done] extracted base main block -> {base_out}')
         return
 
-    if enable_ccwheel and enable_crop:
-        variant = 'ccwheel-5p-crop'
-    elif enable_ccwheel:
-        variant = 'ccwheel-5p'
-    else:
-        variant = 'crop-modes'
+    parts = []
+    if enable_ccwheel:
+        parts.append('ccwheel-5p')
+    if enable_crop:
+        parts.append('crop' if (enable_ccwheel or enable_diptych) else 'crop-modes')
+    if enable_diptych:
+        parts.append('diptych')
+    variant = '-'.join(parts)
 
     cc_dir = os.path.join(REPO_ROOT, 'mods', 'ccwheel-5p')
     cr_dir = os.path.join(REPO_ROOT, 'mods', 'crop-modes')
+    dp_dir = os.path.join(REPO_ROOT, 'mods', 'diptych')
     packer = load_module('pack_ccwheel_5p', os.path.join(cc_dir, 'pack_ccwheel_5p.py'))
     cc_builder = load_module('build_ccwheel_5p', os.path.join(cc_dir, 'build_ccwheel_5p.py')) if enable_ccwheel else None
     cr_builder = load_module('build_crop_modes', os.path.join(cr_dir, 'build_crop_modes.py')) if enable_crop else None
+    dp_builder = load_module('build_diptych_mod', os.path.join(dp_dir, 'build_diptych_mod.py')) if enable_diptych else None
 
     if lineage == 'e14p':
         main_out = os.path.join(out_dir, f'e14p-{variant}-main.bin')
@@ -211,16 +235,22 @@ def run_patch(args):
     else:
         main_out = os.path.join(out_dir, f'{lineage}-{variant}-main.bin')
         bin_out = os.path.join(out_dir, f'E1431900-{lineage}-{variant}.BIN')
-    card_out = os.path.join(out_dir, f'to-card-{variant}', 'DCOLYMP', 'E1439999.BIN')
+    card_dir = os.path.join(out_dir, f'to-card-{variant}')
+    card_out = os.path.join(card_dir, 'DCOLYMP', 'E1439999.BIN')
+    dat_out = os.path.join(card_dir, 'DIPTYCH', 'DIPTA53.DAT')
 
     def apply_chain(base_path, workdir):
         cur = base_path
         if enable_ccwheel:
-            nxt = os.path.join(workdir, f'{lineage}-after-ccwheel.bin') if enable_crop else main_out
+            nxt = os.path.join(workdir, f'{lineage}-after-ccwheel.bin') if (enable_crop or enable_diptych) else main_out
             cc_builder.main(src_path=cur, dst_path=nxt, use_prebuilt=args.prebuilt, target=lineage)
             cur = nxt
         if enable_crop:
-            cr_builder.main(src_path=cur, dst_path=main_out, target=lineage)
+            nxt = os.path.join(workdir, f'{lineage}-after-crop.bin') if enable_diptych else main_out
+            cr_builder.main(src_path=cur, dst_path=nxt, target=lineage)
+            cur = nxt
+        if enable_diptych:
+            dp_builder.main(src_path=cur, dst_path=main_out, target=lineage)
 
     with tempfile.TemporaryDirectory(prefix='om1_patch_') as tmpdir:
         if args.keep_base:
@@ -241,9 +271,21 @@ def run_patch(args):
         card_path=card_out,
     )
 
+    dat_sha = None
+    if enable_diptych:
+        dat_src = os.path.join(dp_dir, 'DIPTA53.DAT')
+        os.makedirs(os.path.dirname(dat_out), exist_ok=True)
+        shutil.copyfile(dat_src, dat_out)
+        with open(dat_src, 'rb') as fs, open(dat_out, 'rb') as fd:
+            src_sha = hashlib.sha256(fs.read()).hexdigest()
+            dat_sha = hashlib.sha256(fd.read()).hexdigest()
+        if dat_sha != src_sha:
+            raise SystemExit(f'ERROR: DIPTA53.DAT readback SHA-256 mismatch: {dat_sha} != {src_sha}')
+
     mods_desc = ' + '.join(
-        ([f'CCWheel-5P'] if enable_ccwheel else []) +
-        ([f'Crop Modes (5:4, XPan 65:24, 21:9 + frame lines)'] if enable_crop else [])
+        (['CCWheel-5P'] if enable_ccwheel else []) +
+        (['Crop Modes (5:4, XPan 65:24, 21:9 + frame lines)'] if enable_crop else []) +
+        (['Half-Frame Diptych (3:4×2 A53 v5.8)'] if enable_diptych else [])
     )
     print('')
     print(f'=== Summary ({lineage} / {variant}) ===')
@@ -251,6 +293,8 @@ def run_patch(args):
     print(f'  Patched main block : {main_out}')
     print(f'  Flashable container: {bin_out}')
     print(f'  SD card image      : {card_out}')
+    if dat_sha:
+        print(f'  A53 payload        : {dat_out} (SHA-256: {dat_sha})')
     print(f'  Output SHA-256     : {out_sha}')
     print(f'  Block 0 tail cks   : 0x{cks:08x}')
     print('')
@@ -291,7 +335,12 @@ def parse_args(argv=None):
     ap.add_argument(
         '--no-ccwheel',
         action='store_true',
-        help='Disable CCWheel-5P (apply Crop Modes only)',
+        help='Disable CCWheel-5P (apply other enabled modules only)',
+    )
+    ap.add_argument(
+        '--no-diptych',
+        action='store_true',
+        help='Disable Half-Frame Diptych (apply CCWheel-5P / Crop Modes only)',
     )
     return ap.parse_args(argv)
 

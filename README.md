@@ -1,9 +1,10 @@
 # OM-1 Color Mod & Firmware Research Workspace
 
-基于 **OM-1（同时支持 OM-1 II 移植版 `E14P` 与原厂 OM-1 v1.9 `E143` 双血统）** 的纯 Python 固件注入工具及配套 `om-emu` 仿真环境，默认同时集成两大功能：
+基于 **OM-1（同时支持 OM-1 II 移植版 `E14P` 与原厂 OM-1 v1.9 `E143` 双血统）** 的纯 Python 固件注入工具及配套 `om-emu` 仿真环境，默认同时集成三大功能：
 
 - **CCWheel-5P**：5 套独立 12 色区色彩配置（`21`、`54..56`、`57`）
 - **Crop Modes**：新增 `5:4` / `XPan (65:24)` / `21:9` 画幅、实时取景框线与全链路联动（后背屏与 EVF 均支持摇杆/对焦框）
+- **Half-Frame Diptych（`3:4×2`）**：两次快门 A53 自动合成 `5184×3456` Q94 双联画、双半屏定格预览、高清自动回看、`WARM A53` 预热进度条与完整 Touch-AF（v5.8 双血统纯 Python 版）
 
 > **⚠️ 版权与免责声明**  
 > 本仓库 **不包含任何官方或修改后的相机固件二进制文件**（`.BIN` / `.bin` / NAND 解包镜像等已在 `.gitignore` 中排除）。请自行准备合规基线镜像，并自行评估刷机风险。
@@ -12,12 +13,12 @@
 
 ## 一、快速开始（纯 Python，无需 WSL / 交叉编译器）
 
-只需 **Python 3.8+**（仅标准库，Windows / macOS / Linux 原生运行，零第三方依赖）。仓库已随附双血统预编译清单（[`mods/ccwheel-5p/prebuilt*.json`](./mods/ccwheel-5p/)、[`mods/crop-modes/prebuilt*.json`](./mods/crop-modes/)），仅含原创 Hook 字节码、图标与重定位表。
+只需 **Python 3.8+**（仅标准库，Windows / macOS / Linux 原生运行，零第三方依赖）。仓库已随附双血统预编译清单（[`mods/ccwheel-5p/prebuilt*.json`](./mods/ccwheel-5p/)、[`mods/crop-modes/prebuilt*.json`](./mods/crop-modes/)、[`mods/diptych/prebuilt*.json`](./mods/diptych/)），仅含原创 Hook 字节码、图标与重定位表。
 
 ### 1. 一键构建
 
 ```bash
-# 默认同时注入 CCWheel-5P + Crop Modes（自动识别 E14P / E143 基线或衍生改版）
+# 默认同时注入 CCWheel-5P + Crop Modes + Diptych（自动识别 E14P / E143 基线或衍生改版）
 python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 ```
 
@@ -25,8 +26,9 @@ python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 
 | 参数 | 说明 |
 | --- | --- |
-| `--no-crop` | 仅注入 CCWheel-5P（输出 `*-ccwheel-5p`） |
-| `--no-ccwheel` | 仅注入 Crop Modes（输出 `*-crop-modes`） |
+| `--no-diptych` | 关闭半格拼图（仅注入 CCWheel-5P + Crop Modes，保持旧版输出名） |
+| `--no-crop` | 关闭 Crop Modes |
+| `--no-ccwheel` | 关闭 CCWheel-5P |
 | `--out-dir <dir>` | 指定输出目录（默认 `./out-fs1`） |
 | `--extract-only` | 仅解扰并校验 Block 0，导出 `<lineage>-base-main.bin` |
 | `--keep-base` | 构建后保留 `<lineage>-base-main.bin` |
@@ -35,10 +37,10 @@ python patch_firmware.py <path/to/OM1-2-PORT-VERSION_or_E143_or_MOD.BIN>
 
 | 血统 | 完整容器 / SD 卡刷机文件（默认写入 `out-fs1/`） |
 | --- | --- |
-| `e14p`（OM-1 II 移植版） | `E1431900-fs1-ccwheel-5p-crop.BIN`<br>`to-card-ccwheel-5p-crop/DCOLYMP/E1439999.BIN` |
-| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-ccwheel-5p-crop.BIN`<br>`to-card-ccwheel-5p-crop/DCOLYMP/E1439999.BIN` |
+| `e14p`（OM-1 II 移植版） | `E1431900-fs1-ccwheel-5p-crop-diptych.BIN`<br>`to-card-ccwheel-5p-crop-diptych/DCOLYMP/E1439999.BIN`<br>`to-card-ccwheel-5p-crop-diptych/DIPTYCH/DIPTA53.DAT` |
+| `e143`（原厂 OM-1 v1.9） | `E1431900-e143-ccwheel-5p-crop-diptych.BIN`<br>`to-card-ccwheel-5p-crop-diptych/DCOLYMP/E1439999.BIN`<br>`to-card-ccwheel-5p-crop-diptych/DIPTYCH/DIPTA53.DAT` |
 
-将对应目录中的 `DCOLYMP/` 复制到格式化后的 SD 卡根目录按常规方式刷机。  
+将对应目录中的 `DCOLYMP/` **和 `DIPTYCH/`** 一并复制到格式化后的 SD 卡根目录按常规方式刷机（若使用 `--no-diptych` 则无需 `DIPTYCH/`）。  
 > **提示**：两个血统共用同一 SD 卡文件名 `DCOLYMP/E1439999.BIN`，连续构建不同基线时后者会覆盖前者；请最后构建要刷入的基线。
 
 > **🛑 普通用户 & AI Agent 停止提示**  
@@ -109,8 +111,9 @@ OM-1 / OM-1 II 固件未编译进 OM-3（`E147`）的 `5440–5443` 编辑器，
 # 重新汇编并同步 prebuilt.json / prebuilt_e143.json（支持 e14p | e143 | all）
 bash mods/ccwheel-5p/asm_ccwheel_5p.sh all
 bash mods/crop-modes/asm_crop_modes.sh all   # Windows 下建议在 WSL 中运行
+bash mods/diptych/asm_diptych.sh all         # 含 exreg1 与 MN10300 栈帧 0/0 审计
 
-# 统一构建与封包（先注入 CCWheel-5P，再注入 Crop Modes）
+# 统一构建与封包（顺序：CCWheel-5P -> Crop Modes -> Half-Frame Diptych）
 python patch_firmware.py <path/to/BASE.BIN>
 ```
 
@@ -149,6 +152,7 @@ om1-color-profiles/
 ├── mods/
 │   ├── ccwheel-5p/                # 5 档独立 12 色区（.s / .ld / asm / build / pack / prebuilt*.json）
 │   ├── crop-modes/                # 5:4 / XPan / 21:9 + 框线 + AF 修复（.s / .ld / asm / build / icons / prebuilt*.json）
+│   ├── diptych/                   # 3:4×2 半格拼图 A53 v5.8（.s / .inc / .ld / asm / DIPTA53.DAT / prebuilt*.json）
 │   └── maps/                      # 双血统 Picture Mode 映射（e143 / e146）
 ├── tests/                         # om-emu 自动化验证套件（verify_ccwheel_5p / verify_crop_modes / wsl_play_5p.sh）
 ├── docs/                          # CCWHEEL_5P_SUMMARY.md、CROP_MODES_PITFALLS.md

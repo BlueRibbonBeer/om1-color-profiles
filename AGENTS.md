@@ -24,6 +24,6 @@
    - Emulator results are not camera results: report them as emulator results and list what was not exercised.
 
 4. **Modules and switches**:
-   - `patch_firmware.py` injects CCWheel-5P and Crop Modes together. `--no-crop` gives CCWheel-5P only (old `*-ccwheel-5p` file names); `--no-ccwheel` gives Crop Modes only (`*-crop-modes`).
-   - After editing `mods/crop-modes/crop_modes.s` or its `.ld` files, re-run `bash mods/crop-modes/asm_crop_modes.sh all` so `mods/crop-modes/prebuilt*.json` match the sources; end users build from those prebuilt files alone.
+   - `patch_firmware.py` injects CCWheel-5P, Crop Modes, and Half-Frame Diptych (`3:4×2`, A53 v5.8) together by default, and copies `DIPTYCH/DIPTA53.DAT` into `to-card-*/DIPTYCH/`. Use `--no-diptych` to get legacy `*-ccwheel-5p-crop` output names; `--no-crop` and `--no-ccwheel` toggle the other two modules.
+   - After editing `.s` / `.inc` / `.ld` files, re-run the corresponding `asm_*.sh all` script (`asm_ccwheel_5p.sh`, `asm_crop_modes.sh`, `asm_diptych.sh`) so `prebuilt*.json` match the sources; end users build from those prebuilt files alone.
    - On derived firmwares that already carry another mod's hooks (e.g. Q-LUT on `E1439999.BIN`), the string hook is **chained** to the existing one and the icon lookup restores the facade's `d1` contract before jumping back to stock — third-party hooks must never be blind-replaced; all patch sites are stock-byte-verified at build time and the build aborts on any mismatch. Full post-mortem: [`docs/CROP_MODES_PITFALLS.md`](./docs/CROP_MODES_PITFALLS.md).
