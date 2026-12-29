@@ -1,16 +1,22 @@
 # CCWheel-5P 技术总结
 
-**CCWheel-5P** 在 OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统，均含衍生改版自动重定位）上实现 **5 套完全独立的 12 色区色彩配置模式**，配备 **1.5× 原生 C3D OpenVG 多边形色轮**、**实时 Live View / 成片 `node 11`**、每套配置独立的 12 色区饱和度、锐度（`7`）、对比度（`8`）、长按 OK 单档 12 色归零与断电 NVRAM 持久化能力。
+[← 返回 README](../README.md)
 
-> **⚠️ 血统兼容与双目标支持（`E14P` + 原厂 `E143` v1.9）**  
-> 本套补丁同时维护 **OM-1 II 移植版（`E146 -> E143` / `E14P`）** 与 **原厂 OM-1 v1.9（`E143`）** 两套完整的 Hook / PM 表 / C3D 映射表（均为容器头 `OE\x14\x30`、Block 0 长度 `33,554,368` 字节）：
-> - **`e14p` 基线及衍生固件**：标准移植基线（`9c43cf0ff5ef7a97...`）以及同源衍生改版（如 `E1439999.BIN`），加载 `prebuilt.json`。
-> - **`e143` 基线及衍生固件**：原厂 OM-1 v1.9（`7f791611580925f3...`）以及同源衍生改版（如 `OLY_E_143_1900_0000_0000_EDIT.BIN`），加载 `prebuilt_e143.json` 与 [`mods/maps/e143_pmode_map.py`](../mods/maps/e143_pmode_map.py)。
-> - 两类血统下的衍生固件均由纯 Python 构建器自动探测连续空闲 `0xFF` ROM 空间，结合各自 `prebuilt*.json` 的 ELF 重定位元数据完成 `.text` 代码洞与 `DATA_CAVE` 的动态重定位及 `PM_PAGE` 描述符同步；原厂 OM-1 II (`E146`) 及存在 Hook 冲突的镜像仍会被严格拦截。
+**CCWheel-5P** 在 OM-1（同时支持 OM-1 II 移植版 `E146->E143` / `E14P` 血统与原厂 OM-1 v1.9 `E143` 血统，均含衍生改版自动重定位）上实现 **5 套完全独立的 12 色区色彩配置模式**，配备 **1.5× 原生 C3D OpenVG 多边形色轮**、**实时 Live View / 成片 `node 11`**、每套配置独立的 12 色区饱和度、锐度（`7`）、对比度（`8`）、长按 OK 单档 12 色归零与断电 NVRAM 持久化能力。
 
 ---
 
-## 5 套独立色彩配置档位
+## 一、双血统支持与动态重定位
+
+本套补丁同时维护 **OM-1 II 移植版（`E146 -> E143` / `E14P`）** 与 **原厂 OM-1 v1.9（`E143`）** 两套完整的 Hook / PM 表 / C3D 映射表（均为容器头 `OE\x14\x30`、Block 0 长度 `33,554,368` 字节）：
+
+- **`e14p` 基线及衍生固件**：标准移植基线（`9c43cf0ff5ef7a97...`）以及同源衍生改版（如 `E1439999.BIN`），加载 `prebuilt.json`。
+- **`e143` 基线及衍生固件**：原厂 OM-1 v1.9（`7f791611580925f3...`）以及同源衍生改版（如 `OLY_E_143_1900_0000_0000_EDIT.BIN`），加载 `prebuilt_e143.json` 与 [`mods/maps/e143_pmode_map.py`](../mods/maps/e143_pmode_map.py)。
+- 两类血统下的衍生固件均由纯 Python 构建器自动探测连续空闲 `0xFF` ROM 空间，结合各自 `prebuilt*.json` 的 ELF 重定位元数据完成 `.text` 代码洞与 `DATA_CAVE` 的动态重定位及 `PM_PAGE` 描述符同步；原厂 OM-1 II（`E146`）及存在 Hook 冲突的镜像仍会被严格拦截。
+
+---
+
+## 二、5 套独立色彩配置档位
 
 | 槽位 | Picture Mode (`111`) | 显示名称 ID | `D111` 唯一元组 `(base, tone, bw, 902, 967)` | 12 色区存储 ID（NVRAM） | 锐度 ID (`7`) | 对比度 ID (`8`) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -21,6 +27,7 @@
 | Slot 4 | `57` Myset4 | `0x0168` | `(9, 0, 0, 2, 1)` | `957..965, 326..328` | `968` | `971` |
 
 ### 关键底层设计细节
+
 1. **避免 `909..920` 别名冲突**：原厂属性 `63210[0..11]` 在内部直接映射至设置 ID `909..920`。为防止其他档位下发 `node 11` 时覆盖 Slot 0，Slot 0 改用未占用的 `typ=4, st=2, key=128` 持久化设置 `992..1000, 323..325`，Slot 4 使用 `957..965, 326..328`。
 2. **禁止 `cc2_push` 覆写 `63153` (`902`)**：属性 `63153` 即设置 `902`（`MODE_COLOR_CREATOR_2_SELECT`）。切档时不得对其写死 `1`，且全部 5 条 `D111` 记录通过 `(902 ∈ {1,2,3}, 967 ∈ {0,1})` 唯一区分，确保 `D111` 反向查找与开机恢复精准命中原档位。
 3. **`hookM` (`cave_mod`) 过滤伪 `hookM(111, 21)`**：在色轮（`E14P` 为 `5028`，`E143` 为 `5027`）内部拨动 `615`/`616` 调节时，固件会附带发出一次 `hookM(111, 21)`；当当前活跃槽位并非 Slot 0 时（即位于 `54..57`），`cave_mod` 直接丢弃该次伪写，防止把 `(902, 967)` 重置回 Slot 0。
@@ -28,12 +35,14 @@
    - `E14P`：`stub_color5p` 边栏行 `{111, 7, 8, 5028}`（4 项），默认数据洞起点 `0x603106e0`，`END1 = 0x6030d000`。
    - `E143` v1.9：由于原厂 Color Creator 轮盘控件 ID 为 `5027`（`0x13a3`）且前移，汇编按 `.ifdef TARGET_E143` 切换为 `{111, 7, 8, 5027}`；默认 `.text` 代码洞位于 `0x602f505b`（2,785 字节），默认数据洞位于 `0x602f6800`（`END1 = 0x602f5000`）。
    - 两套血统的锐度与对比度表、`tabB`/`tabC` 均放在对应的数据洞内，并对 `903..908` 与 `968..973` 做 H3 拨轮方向反转。
-5. **15 个 Hook、关键 C3D/UI 数据补丁与双目标构建**：
-   - 汇编 `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
-   - 关键 C3D/UI 数据补丁（[`build_ccwheel_5p.py`](../mods/ccwheel-5p/build_ccwheel_5p.py)）：回填 Slot 2 图集与 ID 表指针（`slot2_atlas_ptr` / `slot2_id_ptr`）、对齐 `wheel_x/y` (`12.0f`) / `tick_x/y` (`-8.0f`) / `dot_x/y` (`-16.0f`)、将 `VARIOUS_DRAW` type 0 切换至 api 5（`vd_type0_to_api5`）、分配 21 MB C3D 堆（`c3d_cc2_heap_21mb`）、清除 ISP `node 11` bit 19 约束（`isp_n11_no_bit19`）、将填充透明度调整为 `0.20f`（`cc2_fill_alpha_020`）、将 LCD/EVF `m0/m4/m5/m6` 显示区域放大约 1.5×，并将色轮页/拍摄条/Live Info 的 12 色区“Color + 色块”表统一为 `[2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]`。
-   - 使用 [`tests/verify_ccwheel_5p.py`](../tests/verify_ccwheel_5p.py) 已在 `om-emu` 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均全部通过 `--phase1` 与冷启动 `--phase2` 实机仿真测试。
+5. **双目标构建与验证**：
+   - `asm_ccwheel_5p.sh [e14p|e143|all]` 支持分别或同时生成 `prebuilt.json`（`121 relocs, 2765B`）与 `prebuilt_e143.json`（`122 relocs, 2785B`），且与 `ld-new` 逐字节一致。
+   - 关键 C3D/UI 数据补丁（[`mods/ccwheel-5p/build_ccwheel_5p.py`](../mods/ccwheel-5p/build_ccwheel_5p.py)）：回填 Slot 2 图集与 ID 表指针（`slot2_atlas_ptr` / `slot2_id_ptr`）、对齐 `wheel_x/y` (`12.0f`) / `tick_x/y` (`-8.0f`) / `dot_x/y` (`-16.0f`)、将 `VARIOUS_DRAW` type 0 切换至 api 5（`vd_type0_to_api5`）、分配 21 MB C3D 堆（`c3d_cc2_heap_21mb`）、清除 ISP `node 11` bit 19 约束（`isp_n11_no_bit19`）、将填充透明度调整为 `0.20f`（`cc2_fill_alpha_020`）、将 LCD/EVF `m0/m4/m5/m6` 显示区域放大约 1.5×，并将色轮页/拍摄条/Live Info 的 12 色区“Color + 色块”表统一为 `[2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]`。
+   - 使用 [`tests/verify_ccwheel_5p.py`](../tests/verify_ccwheel_5p.py) 已在 **`om-emu` 仿真验证** 中对 **`E14P`**、**原厂 `E143` v1.9**（`OM_EMU_MODEL=E143`）及 **重定位衍生版 `E143_EDIT`**（`.text` 动态重定位 `+0x329d0` 至 `0x60327a2b`）均通过 `--phase1` 与冷启动 `--phase2` 测试。
 
-### 15 个 Hook 点总览（`E14P` / `E143`）
+---
+
+## 三、15 个 Hook 点总览（`E14P` / `E143`）
 
 | Hook 符号 | `E14P` 地址 | `E143` 地址 | 作用 |
 | --- | --- | --- | --- |
@@ -55,7 +64,7 @@
 
 ---
 
-## 色轮渲染原理与 OM-3 的区别
+## 四、色轮渲染原理与 OM-3 的区别
 
 为什么本补丁的色轮外观不同于 OM-3（`E147`）的原版 Color Profile 色轮、反而很像 OM-1 原厂单色 Color Creator 色轮？核心原因是它由**固件自身两部分原生组件拼合**而成：
 
